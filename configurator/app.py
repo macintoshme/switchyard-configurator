@@ -149,6 +149,12 @@ def delete_route(index: int) -> dict:
     return manager.delete_route(index)
 
 
+@app.post("/api/normalize-refs")
+def normalize_refs() -> dict:
+    """Consolidate refs that resolve to the same (provider, model) pair."""
+    return manager.normalize_refs()
+
+
 @app.post("/api/sync")
 def sync() -> dict:
     return manager.resync()

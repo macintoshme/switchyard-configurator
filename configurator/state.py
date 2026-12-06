@@ -376,6 +376,177 @@ def _validate_stage_classifier_block(r: Route) -> str | None:
     return None
 
 
+def resolve_model_ref(state: ConfigState, ref: str) -> tuple[str, str]:
+    """Resolve a route reference to its ``(provider_name, model_id)`` pair.
+
+    Qualified refs (``provider|model``) resolve directly; bare model ids
+    resolve to the first provider that serves them — the same rule the TOML
+    generator uses (``model_to_provider``, first wins).
+    """
+    parsed = parse_ref(ref)
+    if parsed:
+        return parsed[0], parsed[1]
+    provider = state.model_to_provider().get(ref)
+    if not provider and state.providers:
+        provider = state.providers[0].name
+    return (provider or "", ref)
+
+
+def duplicate_target_refs(state: ConfigState) -> list[dict]:
+    """(Provider, model) pairs referenced by more than one distinct ref form.
+
+    The switchyard server keeps only one target per (llm_client, model id)
+    pair and drops the rest (WARN at startup); a dropped copy's extra_body is
+    silently lost. Two refs collide when they resolve to the same pair but
+    are spelled differently — e.g. a stale bare ``models/x`` next to the
+    qualified ``prov|models/x``.
+    """
+    groups: dict[tuple[str, str], list[str]] = {}
+    for r in state.routes:
+        if not r.name or not r.id:
+            continue
+        for ref in r.model_refs():
+            if not ref:
+                continue
+            key = resolve_model_ref(state, ref)
+            refs = groups.setdefault(key, [])
+            if ref not in refs:
+                refs.append(ref)
+    return [
+        {"provider": p, "model": m, "refs": refs}
+        for (p, m), refs in groups.items()
+        if len(refs) > 1
+    ]
+
+
+def duplicate_target_error(state: ConfigState) -> str | None:
+    """Save-blocker message when refs collide on one (provider, model)."""
+    dups = duplicate_target_refs(state)
+    if not dups:
+        return None
+    parts = [
+        f"provider '{d['provider']}' model '{d['model']}' referenced as "
+        + " and ".join(f"'{r}'" for r in d["refs"])
+        for d in dups
+    ]
+    return (
+        "The switchyard server keeps only one target per (provider, model) "
+        "pair and drops the rest - the dropped copy's extra_body is silently "
+        "lost. Consolidate these references to one form: " + "; ".join(parts) + "."
+    )
+
+
+def route_target_collision(
+    r: Route, state: ConfigState, editing_idx: int = -1
+) -> str | None:
+    """Error when a (provider, model) pair is referenced under two different
+    spellings — inside *r* itself or against another route.
+
+    That is exactly the shape that emits duplicate target tables in
+    routes.toml; the server then keeps one target per pair and drops the
+    rest, silently losing the dropped copy's extra_body.
+    """
+    refs = [ref for ref in r.model_refs() if ref]
+    seen: dict[tuple[str, str], str] = {}
+    for ref in refs:
+        key = resolve_model_ref(state, ref)
+        if key in seen:
+            return (
+                f"Route '{r.id or r.name}' targets the same (provider, model) twice: "
+                f"'{seen[key]}' and '{ref}'. The switchyard server keeps only one "
+                f"target per (provider, model) pair and drops the rest - use a single "
+                f"reference spelling."
+            )
+        seen[key] = ref
+    for ref in refs:
+        key = resolve_model_ref(state, ref)
+        for i, other in enumerate(state.routes):
+            if i == editing_idx or other is r:
+                continue
+            for oref in other.model_refs():
+                if not oref or oref == ref:
+                    continue
+                if resolve_model_ref(state, oref) == key:
+                    return (
+                        f"Route '{r.id or r.name}' targets '{ref}' on provider "
+                        f"'{key[0]}', which route '{other.id or other.name}' already "
+                        f"targets as '{oref}'. The switchyard server keeps only one "
+                        f"target per (provider, model) pair and drops the rest - "
+                        f"consolidate the two references to one form."
+                    )
+    return None
+
+
+def normalize_route_refs(state: ConfigState) -> dict:
+    """Rewrite the refs of colliding (provider, model) pairs to one spelling.
+
+    Only pairs referenced under more than one spelling are touched — other
+    refs are left exactly as the user wrote them. After this, each colliding
+    pair has one canonical spelling, so the generated routes.toml carries
+    one target table per pair (the server drops duplicates). Route target
+    lists that collapse onto one entry are deduped, with matching weights
+    trimmed.
+
+    Returns ``{"changed": bool, "rewrites": int, "deduped": int}``.
+    """
+    rewrites = 0
+    deduped = 0
+    dup_pairs = {(d["provider"], d["model"]) for d in duplicate_target_refs(state)}
+
+    def canon(ref: str) -> str:
+        if not ref:
+            return ref
+        provider, model = resolve_model_ref(state, ref)
+        if (provider, model) not in dup_pairs:
+            return ref  # not part of a collision: leave the spelling alone
+        return state.canonical_ref(provider, model)
+
+    for r in state.routes:
+        if not r.name or not r.id:
+            continue
+        for field in (
+            "target",
+            "classifier_target",
+            "weak_target",
+            "strong_target",
+            "default_target",
+            "capable_target",
+            "efficient_target",
+            "executor_target",
+            "advisor_target",
+            "stage_classifier_target",
+        ):
+            current = getattr(r, field)
+            if not isinstance(current, str) or not current:
+                continue
+            new = canon(current)
+            if new != current:
+                setattr(r, field, new)
+                rewrites += 1
+        if r.targets:
+            weights = [w for w in (r.weights or "").split(",") if w.strip()]
+            seen: set[str] = set()
+            kept: list[str] = []
+            kept_weights: list[str] = []
+            for i, ref in enumerate(r.targets):
+                new = canon(ref)
+                if new in seen:
+                    deduped += 1
+                    continue
+                seen.add(new)
+                if new != ref:
+                    rewrites += 1
+                kept.append(new)
+                if i < len(weights):
+                    kept_weights.append(weights[i])
+            if kept != r.targets:
+                r.targets = kept
+                if kept_weights and len(kept_weights) == len(kept):
+                    r.weights = ", ".join(kept_weights)
+    changed = rewrites > 0 or deduped > 0
+    return {"changed": changed, "rewrites": rewrites, "deduped": deduped}
+
+
 def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str | None:
     if not r.name:
         return "Route local name is required"
@@ -394,6 +565,11 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
             return f"Route target '{m}' may not contain '|' (reserved as the provider separator)"
         if err := _run_validator(validate_toml_string_value, m, f"Route target '{m}'"):
             return err
+    # Any route type can create the collision: a target pair spelled two ways
+    # emits duplicate target tables that the server drops (extra_body lost).
+    err = route_target_collision(r, state, editing_idx)
+    if err:
+        return err
     if r.type == "passthrough" and not r.target:
         return "Passthrough route requires a target"
     if r.type == "random" and len(r.targets) < 2:
@@ -577,6 +753,9 @@ def validate_for_save(state: ConfigState) -> str | None:
             f"{len(broken)} route(s) reference missing models: "
             f"{', '.join(names)}. Edit them to pick available models."
         )
+    err = duplicate_target_error(state)
+    if err:
+        return err
     cycles = find_route_cycles(s)
     if cycles:
         cycle_desc = "; ".join(" -> ".join(c) for c in cycles)
@@ -937,7 +1116,10 @@ class ConfigManager:
             r = route_from_dict(payload)
             err = validate_route(r, self.state, index)
             if err:
-                return {"ok": False, "error": err}
+                result: dict = {"ok": False, "error": err}
+                if "keeps only one target per (provider, model)" in err:
+                    result["fix"] = {"action": "normalize-refs"}
+                return result
             if index >= 0 and index < len(self.state.routes):
                 self.state.routes[index] = r
             else:
@@ -1051,6 +1233,27 @@ class ConfigManager:
             return None
         return f"{label}: unsupported type (use true/false, number, string, or JSON)"
 
+    # --- Duplicate-reference consolidation ---
+
+    def normalize_refs(self) -> dict:
+        """Rewrite every route ref to the canonical spelling of its
+        (provider, model) pair, so each pair appears once and the generated
+        routes.toml carries one target table per pair (the server drops
+        duplicates). Dedupes random targets that collapse onto one entry."""
+        with self._lock:
+            summary = normalize_route_refs(self.state)
+            if not summary["changed"]:
+                return {"ok": False, "error": "No duplicate references to consolidate"}
+            write_draft(self.state)
+            return {
+                "ok": True,
+                "notification": (
+                    f"Consolidated {summary['rewrites'] + summary['deduped']} "
+                    f"reference(s) - save to apply"
+                ),
+                "state": self.snapshot(),
+            }
+
     # --- Save / restart ---
 
     def save(self) -> dict:
@@ -1071,10 +1274,15 @@ class ConfigManager:
             if err:
                 title = (
                     "Broken Routes" if "missing models" in err
+                    else "Duplicate Targets"
+                    if "keeps only one target per (provider, model)" in err
                     else "Cycle Detected" if "cycle" in err
                     else "Validation"
                 )
-                return {"ok": False, "error": err, "title": title}
+                result: dict = {"ok": False, "error": err, "title": title}
+                if title == "Duplicate Targets":
+                    result["fix"] = {"action": "normalize-refs"}
+                return result
             try:
                 if kube.in_cluster():
                     lines = self._save_to_configmap(temp_state)

@@ -138,12 +138,13 @@ Both mechanisms inject provider tokens as environment variables (`secretKeyRef` 
 
 ## Metrics
 
-Switchyard exposes a set of Prometheus metrics (request/error counters, latency histograms, etc.). When the chart's `ServiceMonitor` is enabled, Prometheus scrapes them automatically, and with `grafanaDashboard.enabled=true` the shipped Grafana dashboard visualises:
+Switchyard exposes a set of Prometheus metrics (request/error counters, latency histograms, token counters, routing-overhead and run-duration histograms). When the chart's `ServiceMonitor` is enabled, Prometheus scrapes them automatically, and with `grafanaDashboard.enabled=true` the shipped Grafana dashboard visualises:
 
-- Request rate
-- Error rate
-- Latency percentiles
-- Per-model request and error counts
+- Request rate and traffic share by model
+- Router vs direct-upstream error rates and error-code distribution
+- Token throughput (prompt/completion/reasoning) per model
+- Total, model-call, and routing-overhead latency percentiles
+- Routing effectiveness: decisions by algorithm, retries recovered, run duration
 
 ## Notes
 

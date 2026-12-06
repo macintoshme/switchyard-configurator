@@ -1460,7 +1460,11 @@ function wireRouteModal() {
       const r = ROUTE.editingIdx >= 0
         ? await api(`/api/routes/${ROUTE.editingIdx}`, { method: "PUT", body })
         : await api("/api/routes", { body });
-      if (!r.ok) { toast("Validation", r.error, "err"); return; }
+      if (!r.ok) {
+        toast("Validation", r.error, "err");
+        offerRefNormalization(r);
+        return;
+      }
       applyState(r);
       closeModal("route-modal");
       renderRoutes();
@@ -1529,6 +1533,22 @@ async function renderReview() {
         statusBox.className = "statusline err";
         statusBox.textContent = (r.title ? r.title + ": " : "") + r.error;
         toast(r.title || "Validation", r.error, "err");
+        offerRefNormalization(r, statusBox, async () => {
+          const s = await api("/api/save", { method: "POST", body: {} });
+          if (!s.ok) {
+            statusBox.className = "statusline err";
+            statusBox.textContent = (s.title ? s.title + ": " : "") + s.error;
+            toast(s.title || "Validation", s.error, "err");
+            return;
+          }
+          statusBox.className = "statusline ok";
+          statusBox.textContent = s.message + "\n" + s.files.join("\n");
+          applyState(s);
+          document.getElementById("unsaved-pill").classList.add("hidden");
+          renderStatus();
+          toast(s.message, s.files.join("\n"), "ok");
+          renderRoutes();
+        });
         return;
       }
       statusBox.className = "statusline ok";
@@ -1621,6 +1641,36 @@ function applyState(r) {
     S.state = r.state;
     renderStatus();
   }
+}
+
+// The server flags a (provider, model) pair referenced under two different
+// spellings (bare vs qualified). The generated routes.toml would then carry
+// duplicate target tables and the server drops all but one - with the
+// dropped copy's extra_body. Consolidate the refs to one spelling, then
+// let the caller retry (onFixed) what was blocked.
+async function offerRefNormalization(r, statusBox, onFixed) {
+  const fix = r && r.fix;
+  if (!fix || fix.action !== "normalize-refs") return;
+  const ok = confirm(
+    `The switchyard server keeps only one target per (provider, model) pair ` +
+    `and drops the rest - the dropped copy's extra_body is silently lost.\n\n` +
+    `Consolidate the duplicate references to one spelling?`
+  );
+  if (!ok) return;
+  const res = await api("/api/normalize-refs", { method: "POST", body: {} });
+  if (!res.ok) {
+    toast("Consolidation failed", res.error, "err");
+    if (statusBox) {
+      statusBox.className = "statusline err";
+      statusBox.textContent = res.error;
+    }
+    return;
+  }
+  applyState(res);
+  renderRoutes();
+  closeModal("route-modal");
+  toast(res.notification || "References consolidated", "", "ok");
+  if (onFixed) await onFixed();
 }
 
 let previousFocus = null;

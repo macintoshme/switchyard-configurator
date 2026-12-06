@@ -1,9 +1,17 @@
 """Two providers serving the same model id.
 
 Each provider's copy of a shared model must be its own, individually
-selectable route target (a load balancer / random route can then split
-traffic across providers), and the config must round-trip without
-collapsing them back into one target.
+selectable route target, and the config must round-trip without collapsing
+them back into one target.
+
+The switchyard server keeps exactly one target per (llm client, model id)
+pair (crates/switchyard-server/src/config.rs) and drops the rest. Offering
+the same model via *several* providers is therefore legal and expected;
+the defect is referencing the *same* (provider, model) pair under two
+spellings (bare vs qualified), which emits duplicate target tables and
+silently loses the dropped copy's extra_body. The configurator blocks that
+shape and offers one-click consolidation (see the duplicate-ref tests
+below).
 """
 
 import pytest
@@ -148,3 +156,201 @@ def test_set_model_extras_per_provider(manager):
     assert manager.state.model_extras[qualify_ref("staging", "GLM-5.2")] == {
         "supports_images": False
     }
+
+
+# ---------------------------------------------------------------------------
+# Duplicate target refs: the server keeps one target per (provider, model)
+# pair and drops the rest (losing their extra_body). The configurator must
+# block configs where the same pair is spelled two ways, and offer
+# one-click consolidation.
+# ---------------------------------------------------------------------------
+
+def _colliding_state():
+    """A passthrough with a stale bare ref plus a random route using the
+    qualified spelling — the same (prod, GLM-5.2) pair two ways."""
+    pa, pb = _shared_state()
+    return ConfigState(
+        providers=[pa, pb],
+        routes=[
+            Route(name="passthrough", id="switchyard/glm", type="passthrough",
+                  target="GLM-5.2"),  # bare -> resolves to prod (first provider)
+            Route(name="lb", id="switchyard/lb", type="random",
+                  targets=[qualify_ref("prod", "GLM-5.2"),
+                           qualify_ref("staging", "GLM-5.2")],
+                  weights="1.0, 1.0"),
+        ],
+    )
+
+
+def test_upsert_flags_cross_route_collision(manager):
+    pa, pb = _shared_state()
+    manager.state = ConfigState(
+        providers=[pa, pb],
+        routes=[Route(name="passthrough", id="switchyard/glm",
+                      type="passthrough", target=qualify_ref("prod", "GLM-5.2"))],
+    )
+    r = manager.upsert_route(
+        -1,
+        {
+            "name": "lb", "id": "switchyard/lb", "type": "passthrough",
+            "target": "GLM-5.2",  # bare spelling of the same (provider, model)
+        },
+    )
+    assert not r["ok"]
+    assert "keeps only one target per (provider, model)" in r["error"]
+    assert r["fix"] == {"action": "normalize-refs"}
+    # The offending route must not have been added.
+    assert len(manager.state.routes) == 1
+
+
+def test_upsert_flags_intra_route_collision(manager):
+    pa, pb = _shared_state()
+    manager.state = ConfigState(providers=[pa, pb], routes=[])
+    r = manager.upsert_route(
+        -1,
+        {
+            "name": "lb", "id": "switchyard/lb", "type": "random",
+            "targets": ["GLM-5.2", qualify_ref("prod", "GLM-5.2")],
+            "weights": "1.0, 1.0",
+        },
+    )
+    assert not r["ok"]
+    assert "same (provider, model) twice" in r["error"]
+    assert manager.state.routes == []
+
+
+def test_same_model_across_providers_still_legal(manager):
+    pa, pb = _shared_state()
+    manager.state = ConfigState(providers=[pa, pb], routes=[])
+    # One model via two providers: legal, each pair referenced once.
+    r = manager.upsert_route(
+        -1,
+        {
+            "name": "lb", "id": "switchyard/lb", "type": "random",
+            "targets": [qualify_ref("prod", "GLM-5.2"),
+                        qualify_ref("staging", "GLM-5.2")],
+            "weights": "1.0, 1.0",
+        },
+    )
+    assert r["ok"], r.get("error")
+    # Routes may share the same target as long as they spell it the same way.
+    r2 = manager.upsert_route(
+        -1,
+        {
+            "name": "lb2", "id": "switchyard/lb2", "type": "random",
+            "targets": [qualify_ref("staging", "GLM-5.2"), "OnlyA"],
+            "weights": "1.0, 1.0",
+        },
+    )
+    assert r2["ok"], r2.get("error")
+
+
+def test_upsert_flags_cross_route_collision_random(manager):
+    """A random route reusing a pair another route spells differently is the
+    shape that emitted duplicate target tables (the live gemma incident)."""
+    pa, pb = _shared_state()
+    manager.state = ConfigState(
+        providers=[pa, pb],
+        routes=[Route(name="passthrough", id="switchyard/glm",
+                      type="passthrough", target=qualify_ref("prod", "GLM-5.2"))],
+    )
+    r = manager.upsert_route(
+        -1,
+        {
+            "name": "lb", "id": "switchyard/lb", "type": "random",
+            "targets": ["GLM-5.2", qualify_ref("staging", "GLM-5.2")],
+            "weights": "1.0, 1.0",
+        },
+    )
+    assert not r["ok"]
+    assert "keeps only one target per (provider, model)" in r["error"]
+    assert r["fix"] == {"action": "normalize-refs"}
+
+
+def test_save_blocks_duplicate_target_refs(manager):
+    manager.state = _colliding_state()
+    r = manager.save()
+    assert not r["ok"]
+    assert r.get("title") == "Duplicate Targets"
+    assert "keeps only one target per (provider, model)" in r["error"]
+    assert r["fix"] == {"action": "normalize-refs"}
+
+
+def test_normalize_refs_then_save(manager):
+    manager.state = _colliding_state()
+    r = manager.normalize_refs()
+    assert r["ok"], r.get("error")
+    # Both routes now spell the pair the same way (canonical = qualified,
+    # since the model is ambiguous).
+    assert manager.state.routes[0].target == qualify_ref("prod", "GLM-5.2")
+    assert manager.state.routes[1].targets == [
+        qualify_ref("prod", "GLM-5.2"),
+        qualify_ref("staging", "GLM-5.2"),
+    ]
+    s = manager.save()
+    assert s["ok"], s.get("error")
+    text = generate_toml(manager.state)
+    # Exactly one target table per (provider, model) pair.
+    assert text.count('id = "GLM-5.2"') == 2
+
+
+def test_normalize_refs_dedupes_random_targets(manager):
+    pa, pb = _shared_state()
+    manager.state = ConfigState(
+        providers=[pa, pb],
+        routes=[
+            Route(name="lb", id="switchyard/lb", type="random",
+                  targets=["GLM-5.2",
+                           qualify_ref("prod", "GLM-5.2"),
+                           qualify_ref("staging", "GLM-5.2")],
+                  weights="1.0, 1.0, 1.0"),
+        ],
+    )
+    r = manager.normalize_refs()
+    assert r["ok"], r.get("error")
+    rt = manager.state.routes[0]
+    assert rt.targets == [
+        qualify_ref("prod", "GLM-5.2"),
+        qualify_ref("staging", "GLM-5.2"),
+    ]
+    # The weight of the dropped (duplicate) entry is trimmed with it.
+    assert [w.strip() for w in rt.weights.split(",")] == ["1.0", "1.0"]
+
+
+def test_normalize_refs_refuses_clean_state(manager):
+    pa, pb = _shared_state()
+    manager.state = ConfigState(
+        providers=[pa, pb],
+        routes=[
+            Route(name="ok", id="switchyard/ok", type="random",
+                  targets=["OnlyA", qualify_ref("staging", "OnlyB")],
+                  weights="1.0, 1.0"),
+        ],
+    )
+    r = manager.normalize_refs()
+    assert not r["ok"]
+    assert manager.state.routes[0].targets == [
+        "OnlyA", qualify_ref("staging", "OnlyB")
+    ]
+
+
+def test_serializer_dedupes_bare_and_qualified():
+    """Even if a colliding state slips past validation, the generated
+    routes.toml must carry one target table per (provider, model) pair."""
+    pa, pb = _shared_state()
+    s = ConfigState(
+        providers=[pa, pb],
+        routes=[
+            Route(name="a", id="switchyard/a", type="passthrough",
+                  target="GLM-5.2"),
+            Route(name="b", id="switchyard/b", type="passthrough",
+                  target=qualify_ref("prod", "GLM-5.2")),
+        ],
+    )
+    text = generate_toml(s)
+    assert text.count('id = "GLM-5.2"') == 1
+    # Both routes point at the same target name.
+    import re
+    ta = re.search(r'\[routes\.a\].*?target = "(\w+)"', text, re.S)
+    tb = re.search(r'\[routes\.b\].*?target = "(\w+)"', text, re.S)
+    assert ta and tb and ta.group(1) == tb.group(1)

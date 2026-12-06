@@ -15,7 +15,7 @@ from .constants import (
     SELF_PROVIDER_NAME,
     SWITCHYARD_DEFAULT_PORT,
 )
-from .models import ConfigState, Provider, Route, parse_ref, qualify_ref
+from .models import REF_SEP, ConfigState, Provider, Route, parse_ref, qualify_ref
 
 
 # ---------------------------------------------------------------------------
@@ -651,12 +651,20 @@ def generate_toml(s: ConfigState) -> str:
         return resolve_ref(ref)[1]
 
     # ---- Pass 1: collect model refs in route order, assign target names ----
-    target_map: dict[str, str] = {}  # ref -> target_name
-    target_order: list[str] = []  # preserve first-seen order
+    # Key targets by the resolved (llm client, model id) pair — the server's
+    # own dedupe key (crates/switchyard-server/src/config.rs). A bare ref and
+    # a qualified ref to the same provider+model must share one target table;
+    # emitting two makes the server drop one (WARN at startup) and its
+    # extra_body is silently lost.
+    target_map: dict[tuple[str, str], str] = {}  # (model_id, client) -> target_name
+    target_order: list[str] = []  # first-seen ref per target (for extras lookup)
 
     def assign_target(model_ref: str) -> None:
-        if model_ref and model_ref not in target_map:
-            target_map[model_ref] = f"target_{len(target_order)}"
+        if not model_ref:
+            return
+        key = resolve_ref(model_ref)
+        if key not in target_map:
+            target_map[key] = f"target_{len(target_order)}"
             target_order.append(model_ref)
 
     for route in s.routes:
@@ -668,17 +676,25 @@ def generate_toml(s: ConfigState) -> str:
     # ---- targets (all grouped together) ----
     targets: dict[str, dict] = {}
     for model_ref in target_order:
-        tname = target_map[model_ref]
         model_id, client = resolve_ref(model_ref)
+        tname = target_map[(model_id, client)]
         entry: dict[str, object] = {"id": model_id, "llm_client": client}
         # Per-model extra_body (capability flags, provider-specific request
         # params) — emitted as a sub-table; the server merges it into every
         # request body sent to this model's provider. Keyed by the canonical
         # provider|model ref so two providers serving the same model can each
-        # carry their own extras.
-        parsed = parse_ref(model_ref)
-        extra_key = model_ref if parsed else s.canonical_ref(client, model_id)
-        extra = s.model_extras.get(extra_key)
+        # carry their own extras; also accept the raw ref and both bare and
+        # qualified spellings, since state may hold extras under any of them.
+        extra = None
+        for key in (
+            s.canonical_ref(client, model_id),
+            model_ref,
+            f"{client}{REF_SEP}{model_id}",
+            model_id,
+        ):
+            extra = s.model_extras.get(key)
+            if extra:
+                break
         if extra:
             entry["extra_body"] = extra
         targets[tname] = entry
@@ -689,11 +705,7 @@ def generate_toml(s: ConfigState) -> str:
     def tn(model_ref: str) -> str:
         if not model_ref:
             return ""
-        if model_ref in target_map:
-            return target_map[model_ref]
-        # Accept a bare model id that was emitted qualified: e.g. a route
-        # holding a stale bare reference to an ambiguous model.
-        return target_map.get(s.canonical_ref(resolve_ref(model_ref)[1], model_ref), "")
+        return target_map.get(resolve_ref(model_ref), "")
 
 # ---- Pass 2: build route tables ----
     routes: dict[str, dict] = {}
