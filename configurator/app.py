@@ -67,6 +67,12 @@ class ModelExtrasPayload(BaseModel):
     extra_body: dict
 
 
+class ModelContextPayload(BaseModel):
+    model: str
+    # Token count or empty/None to stop advertising. Validated server-side.
+    context_window: str | int | None = None
+
+
 # ---------------------------------------------------------------------------
 # Health / status
 # ---------------------------------------------------------------------------
@@ -172,6 +178,11 @@ def get_model_hints() -> dict:
 @app.post("/api/models/extras")
 def set_model_extras(payload: ModelExtrasPayload) -> dict:
     return manager.set_model_extras(payload.model, payload.extra_body)
+
+
+@app.post("/api/models/context")
+def set_model_context(payload: ModelContextPayload) -> dict:
+    return manager.set_model_context(payload.model, payload.context_window)
 
 
 # ---------------------------------------------------------------------------

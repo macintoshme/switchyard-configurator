@@ -20,6 +20,7 @@ from switchyard_config import constants as C
 from switchyard_config import hints as model_hints
 from switchyard_config import kube
 from switchyard_config.endpoints import (
+    fetch_model_contexts,
     fetch_models_from_endpoint,
     is_switchyard_running,
     probe_endpoint,
@@ -129,6 +130,7 @@ def provider_to_dict(p: Provider) -> dict:
         "max_retries": p.max_retries,
         "available_models": list(p.available_models),
         "selected_models": list(p.selected_models),
+        "model_context": dict(p.model_context),
         "is_self": p.name == C.SELF_PROVIDER_NAME,
         "display_label": provider_display_name(p),
     }
@@ -139,6 +141,7 @@ def route_to_dict(r: Route) -> dict:
         "name": r.name,
         "id": r.id,
         "type": r.type,
+        "context_window": r.context_window,
         "target": r.target,
         "targets": list(r.targets),
         "weights": r.weights,
@@ -237,6 +240,7 @@ def route_from_dict(d: dict) -> Route:
         name=_str(d.get("name")),
         id=_str(d.get("id")),
         type=rtype,
+        context_window=_str(d.get("context_window")),
         target=_str(d.get("target")),
         targets=_str_list(d.get("targets")),
         weights=_str(d.get("weights")),
@@ -555,6 +559,9 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
     if not r.id:
         return "Route ID is required"
     if err := _run_validator(validate_toml_string_value, r.id, "Route ID"):
+        return err
+    # context_window is common to all route types (advertised via /v1/models).
+    if err := _run_validator(validate_int_field, r.context_window, "Context window", minimum=1):
         return err
     if not state.selected_models:
         return "No models available - configure providers and select models first"
@@ -932,6 +939,12 @@ class ConfigManager:
         flags) that JavaScript's RegExp rejects."""
         loaded = model_hints.load_model_hints()
         hint_list = loaded.get("hints", [])
+        # Passthrough route advertising surface per model id: the route whose
+        # id equals the model id carries the advertised context_window.
+        passthrough_by_id = {
+            r.id: r for r in self.state.routes
+            if r.type == "passthrough" and r.id
+        }
         rows: list[dict] = []
         counts = self.state.model_provider_counts()
         for p in self.state.providers:
@@ -939,6 +952,7 @@ class ConfigManager:
                 continue
             for m in p.selected_models:
                 ref = self.state.canonical_ref(p.name, m)
+                route = passthrough_by_id.get(m)
                 rows.append({
                     "ref": ref,
                     "model": m,
@@ -947,6 +961,12 @@ class ConfigManager:
                     "provider_label": provider_display_name(p),
                     "extra_body": dict(self.state.model_extras.get(ref, {})),
                     "hint": model_hints.match_hint(m, hint_list),
+                    # Advertised context: the passthrough route's value
+                    # ("" when unset), the provider-detected value, and
+                    # whether a route exists to carry it at all.
+                    "context_window": route.context_window if route else "",
+                    "detected_context": p.model_context.get(m),
+                    "has_passthrough_route": route is not None,
                 })
         return rows
 
@@ -1033,9 +1053,16 @@ class ConfigManager:
             return {"ok": False, "error": str(e)}
 
     def refresh_models(self) -> dict:
-        """Fetch fresh model lists from all configured providers."""
+        """Fetch fresh model lists from all configured providers.
+
+        Also detects per-model context lengths (see
+        :func:`switchyard_config.endpoints.fetch_model_contexts`). A detected
+        value is copied onto the model's passthrough route when that route
+        does not advertise a context yet — user-set values are never
+        overwritten.
+        """
         with self._lock:
-            results: list[tuple[int, str, list[str] | None, str]] = []
+            results: list[tuple[int, str, list[str] | None, dict[str, int], str]] = []
             targets = [
                 (i, p) for i, p in enumerate(self.state.providers)
                 if p.name != C.SELF_PROVIDER_NAME
@@ -1051,37 +1078,71 @@ class ConfigManager:
             total = 0
             errors: list[str] = []
             successes: list[str] = []
-            for idx, name, models, error in results:
+            for idx, name, models, contexts, error in results:
                 p = self.state.providers[idx]
                 if models is not None:
                     p.available_models = models
                     p.selected_models = list(models)
+                    p.model_context = contexts
                     total += len(models)
-                    successes.append(f"{name}: {len(models)}")
+                    ctx_note = f", {len(contexts)} ctx detected" if contexts else ""
+                    successes.append(f"{name}: {len(models)}{ctx_note}")
                 else:
                     errors.append(f"{name}: {error}")
 
             self._sync()
+            applied = self._apply_detected_contexts()
             write_draft(self.state)
             return {
                 "ok": True,
                 "total": total,
                 "providers": successes,
                 "errors": errors,
+                "context_applied": applied,
                 "state": self.snapshot(),
             }
 
     @staticmethod
-    def _fetch_one(i: int, p: Provider) -> tuple[int, str, list[str] | None, str]:
+    def _fetch_one(
+        i: int, p: Provider
+    ) -> tuple[int, str, list[str] | None, dict[str, int], str]:
         if not p.endpoint:
-            return i, p.name, None, "no endpoint configured"
+            return i, p.name, None, {}, "no endpoint configured"
         if p.api_key_env and not p.api_key:
-            return i, p.name, None, f"{p.api_key_env} not set"
+            return i, p.name, None, {}, f"{p.api_key_env} not set"
         try:
             models = fetch_models_from_endpoint(p.endpoint, p.api_key)
-            return i, p.name, models, ""
         except Exception as e:
-            return i, p.name, None, str(e)
+            return i, p.name, None, {}, str(e)
+        # Context detection is best-effort: a provider without any known
+        # context source simply contributes nothing.
+        try:
+            contexts = fetch_model_contexts(p.endpoint, p.api_key)
+        except Exception:
+            contexts = {}
+        return i, p.name, models, contexts, ""
+
+    def _apply_detected_contexts(self) -> int:
+        """Write detected context lengths onto passthrough routes missing one.
+
+        Only auto/advertised surfaces are touched: a passthrough route whose
+        id is the model id (that route's id is what clients call and what
+        /v1/models reports). Routes that already advertise a context keep it
+        — a detection never overrides a user's number. Returns the count of
+        routes updated.
+        """
+        routes_by_id: dict[str, Route] = {}
+        for r in self.state.routes:
+            if r.type == "passthrough" and r.id:
+                routes_by_id.setdefault(r.id, r)
+        applied = 0
+        for p in self.state.providers:
+            for model, ctx in p.model_context.items():
+                route = routes_by_id.get(model)
+                if route is not None and not route.context_window.strip():
+                    route.context_window = str(ctx)
+                    applied += 1
+        return applied
 
     def upsert_provider(self, index: int, payload: dict) -> dict:
         """Add (index -1) or update (index >= 0) a provider."""
@@ -1091,6 +1152,11 @@ class ConfigManager:
             if err:
                 return {"ok": False, "error": err}
             if index >= 0 and index < len(self.state.providers):
+                old = self.state.providers[index]
+                if old.name == p.name:
+                    # Keep the detected-context cache while editing a provider
+                    # in place (a model refresh replaces it anyway).
+                    p.model_context = old.model_context
                 self.state.providers[index] = p
             else:
                 self.state.providers.append(p)
@@ -1232,6 +1298,56 @@ class ConfigManager:
                     return err
             return None
         return f"{label}: unsupported type (use true/false, number, string, or JSON)"
+
+    # --- Per-model context window (Models tab) ---
+
+    def set_model_context(self, model: str, context_window: object) -> dict:
+        """Set (or clear) the context length advertised by the model's
+        passthrough route.
+
+        The switchyard server advertises context per *route* (GET /v1/models
+        data[].context_length), and each selected model's public surface is
+        its auto passthrough route (id == model id). A model shared by
+        several providers gets no auto passthrough, so there is nothing to
+        advertise on — its context belongs on the routed routes that use it.
+        """
+        with self._lock:
+            model = (model or "").strip()
+            if not model:
+                return {"ok": False, "error": "Model is required"}
+            canonical = {t["ref"]: t for t in self.state.target_options()}
+            opt = canonical.get(model)
+            if opt is None:
+                return {"ok": False, "error": f"Unknown or unselected model '{model}'"}
+            route = next(
+                (
+                    r for r in self.state.routes
+                    if r.type == "passthrough" and r.id == opt["model"]
+                ),
+                None,
+            )
+            if route is None:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"'{opt['model']}' has no passthrough route to advertise on - "
+                        "shared models are only reachable through routed routes; set "
+                        "the context window on those routes instead."
+                    ),
+                }
+            raw = "" if context_window is None else str(context_window).strip()
+            if raw:
+                err = _run_validator(validate_int_field, raw, "Context window", minimum=1)
+                if err:
+                    return {"ok": False, "error": err}
+            route.context_window = raw
+            write_draft(self.state)
+            advertised = raw or "cleared"
+            return {
+                "ok": True,
+                "notification": f"Context window {advertised} for {opt['model']} - save to apply",
+                "state": self.snapshot(),
+            }
 
     # --- Duplicate-reference consolidation ---
 

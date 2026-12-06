@@ -131,6 +131,12 @@ class Route:
     id: str = ""  # model ID clients send (e.g., "switchyard/smart")
     type: str = "passthrough"  # one of ROUTE_TYPE_KEYS
 
+    # Common (all route types): token count advertised by the switchyard
+    # server's GET /v1/models for this route as data[].context_length.
+    # Advertise-only — the server does not enforce a request limit. Empty
+    # means "not advertised" (the field stays null for clients).
+    context_window: str = ""
+
     # passthrough
     target: str = ""
 
@@ -263,6 +269,12 @@ class Provider:
     available_models: list[str] = field(default_factory=list)
     selected_models: list[str] = field(default_factory=list)
     max_retries: int = 2  # upstream transport retry count
+    # Per-model context lengths detected from the provider endpoint
+    # (model id -> tokens). In-memory cache only: refreshed by
+    # fetch_model_contexts, never persisted to routes.toml. Detected values
+    # are copied onto the auto passthrough route's context_window, which is
+    # what gets advertised and saved.
+    model_context: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass

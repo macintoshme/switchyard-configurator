@@ -128,6 +128,11 @@
         </label>
         <p id="r-type-desc" class="help"></p>
 
+        <label>Context window (tokens)
+          <input id="r-context-window" type="number" min="1" placeholder="blank = not advertised" />
+          <span class="help">Advertised to clients as this route's <code>context_length</code> in GET /v1/models (what Claude Code &amp; friends use as their context budget). Advertise-only - the proxy does not enforce it. Blank omits the field.</span>
+        </label>
+
         <!-- passthrough -->
         <div id="sec-passthrough" class="sec hidden">
           <label>Target</label><div id="r-passthrough-target"></div>
@@ -458,6 +463,12 @@
       <div class="modal-body">
         <p class="help" id="m-provider"></p>
         <div id="m-hint-box" class="card hint-box hidden"></div>
+
+        <div class="subhead">Context window</div>
+        <label>Advertised context length (tokens)
+          <input id="m-context-window" type="number" min="1" placeholder="blank = not advertised" />
+          <span class="help" id="m-context-help">Written to this model's passthrough route as <code>context_window</code>; the proxy reports it as <code>context_length</code> in GET /v1/models. Advertise-only - requests are not limited by it.</span>
+        </label>
 
         <div class="subhead">Capabilities</div>
         <p class="help">What this model accepts. Stored as <code>supports_*</code> keys in the target's <code>extra_body</code>; the switchyard translation layer passes content through by default, so these serve extension policies and documentation. Use the select to leave a capability unset, allow it, or explicitly block it.</p>

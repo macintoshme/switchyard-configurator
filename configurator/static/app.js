@@ -665,6 +665,12 @@ function valueText(v) {
   return typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
 }
 
+// Token counts read easier with thousands separators.
+function fmtTokens(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toLocaleString("en-US") : String(v);
+}
+
 // Suggested values must be deep-copied when applied: the hint object is
 // shared across renders, and in-place edits (e.g. tunable selects writing
 // nested paths) would otherwise mutate the suggestion itself.
@@ -753,16 +759,22 @@ function renderModels() {
         : sug.matches
           ? `<span class="tag ok">all set</span>`
           : `${sug.unset.length ? suggestedChips(sug.unset, tunables) : ""}${sug.differing.length ? `<span class="tag err">${sug.differing.length} value(s) differ</span>` : ""}`;
+      const ctxCol = m.context_window
+        ? `<span class="tag ok" title="advertised context_length in GET /v1/models">${fmtTokens(m.context_window)}</span>`
+        : m.detected_context
+          ? `<span class="tag warn" title="detected from the provider - open Settings to apply it">${fmtTokens(m.detected_context)} (detected)</span>`
+          : `<span class="help">—</span>`;
       return `<tr>
         <td class="mono">${escapeHtml(m.model)}</td>
         <td>${escapeHtml(m.provider_label || m.provider)}</td>
+        <td>${ctxCol}</td>
         <td>${extrasChips(m.extra_body, tunables)}</td>
         <td>${suggestCol}</td>
         <td style="text-align:right"><button class="btn small" data-model-settings="${escapeHtml(m.ref)}">Settings</button></td>
       </tr>`;
     }).join("");
     html += `<div class="table-wrapper"><table>
-      <tr><th>Model</th><th>Provider</th><th>Settings</th><th>Suggested</th><th style="text-align:right">Actions</th></tr>
+      <tr><th>Model</th><th>Provider</th><th>Context</th><th>Settings</th><th>Suggested</th><th style="text-align:right">Actions</th></tr>
       ${rows}
     </table></div>`;
     if (suggestAll) {
@@ -813,6 +825,8 @@ function openModelModal(ref) {
     model: row ? row.model : (ref || "").split("|").pop(),
     provider: row ? row.provider : null,
     provider_label: row ? row.provider_label : null,
+    context: row ? String(row.context_window || "") : "",
+    contextOriginal: row ? String(row.context_window || "") : "",
     extras: JSON.parse(JSON.stringify((row && row.extra_body) || {})),
   };
   renderModelModal();
@@ -826,6 +840,26 @@ function renderModelModal() {
   const row = (S.state.models || []).find((m) => m.ref === MODEX.ref);
   prov.innerHTML = `<span class="mono">${escapeHtml(MODEX.model || "")}</span>`
     + (MODEX.provider_label ? ` &mdash; ${escapeHtml(MODEX.provider_label)}` : "");
+
+  // Context window: written onto the model's passthrough route (the route
+  // whose id clients call), not into extra_body. Detected values only
+  // prefill the placeholder - the operator's number is authoritative.
+  const ctxInput = document.getElementById("m-context-window");
+  const ctxHelp = document.getElementById("m-context-help");
+  const detected = row ? row.detected_context : null;
+  const hasRoute = row ? row.has_passthrough_route : false;
+  ctxInput.value = MODEX.context || "";
+  ctxInput.disabled = !hasRoute;
+  ctxInput.placeholder = detected ? `${detected} (detected)` : "blank = not advertised";
+  if (!hasRoute) {
+    ctxHelp.textContent = (detected
+      ? `Provider reports ${fmtTokens(detected)} tokens, but `
+      : "") + `this model is shared by several providers and has no passthrough route of its own - set the context window on the routes that target it.`;
+  } else if (detected && String(detected) !== String(MODEX.context || "")) {
+    ctxHelp.innerHTML = `Provider reports <b>${fmtTokens(detected)}</b> tokens. Stored as <code>context_window</code> on the model's passthrough route and advertised as <code>context_length</code> in GET /v1/models; requests are not limited by it.`;
+  } else {
+    ctxHelp.innerHTML = `Stored as <code>context_window</code> on the model's passthrough route and advertised as <code>context_length</code> in GET /v1/models. Advertise-only - requests are not limited by it.`;
+  }
 
   // Hint box with description, match state, and one-click actions.
   const sug = suggestionState(MODEX.model, extras);
@@ -1003,6 +1037,11 @@ function parseExtraValue(text, type) {
 }
 
 function wireModelModal() {
+  // Keep the modal state in sync so re-renders (capability changes) do not
+  // discard a half-typed context window.
+  document.getElementById("m-context-window").oninput = (e) => {
+    MODEX.context = e.target.value.trim();
+  };
   document.getElementById("m-add-extra").onclick = () => {
     const wrap = document.getElementById("m-extras");
     if (wrap.querySelector("p.help")) wrap.innerHTML = "";
@@ -1025,9 +1064,24 @@ function wireModelModal() {
       });
       if (!r.ok) { toast("Validation", r.error, "err"); return; }
       applyState(r);
+      const msgs = [r.notification || "Model settings saved"];
+      // The context window lives on the model's passthrough route, not in
+      // extra_body, so it is a separate call - only when it changed.
+      const ctxNew = String(MODEX.context || "");
+      if (ctxNew !== String(MODEX.contextOriginal || "")) {
+        const c = await api("/api/models/context", {
+          body: { model: MODEX.ref, context_window: ctxNew },
+        });
+        if (c.ok) {
+          applyState(c);
+          if (c.notification) msgs.push(c.notification);
+        } else {
+          toast("Context window not applied", c.error, "warn");
+        }
+      }
       closeModal("model-modal");
       renderModels();
-      toast(r.notification || "Model settings saved", "", "ok");
+      toast(msgs.join(" - "), "", "ok");
     });
 }
 
@@ -1043,6 +1097,7 @@ function openRouteModal(route, index) {
     index >= 0 ? "Edit Route" : "Add Route";
   document.getElementById("r-name").value = route ? route.name : "";
   document.getElementById("r-id").value = route ? route.id : "";
+  document.getElementById("r-context-window").value = route ? (route.context_window || "") : "";
   const typeSel = document.getElementById("r-type");
   typeSel.innerHTML = ROUTE_TYPES.map(([k, l]) => `<option value="${k}">${escapeHtml(l)}</option>`).join("");
   typeSel.value = ROUTE.type;
@@ -1347,6 +1402,7 @@ function routePayload() {
     name: document.getElementById("r-name").value.trim(),
     id: document.getElementById("r-id").value.trim(),
     type,
+    context_window: document.getElementById("r-context-window").value.trim(),
   };
   const selVal = (wrapId) => (document.getElementById(wrapId).querySelector("select") || {}).value || "";
   const checked = (wrapId) => Array.from(document.querySelectorAll(`#${wrapId} input:checked`)).map((c) => c.value);

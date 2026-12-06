@@ -3,10 +3,34 @@
 from __future__ import annotations
 
 import json
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
 from .constants import SWITCHYARD_URL
+
+
+def fetch_model_cards_from_endpoint(
+    endpoint: str, token: str, timeout: float = 15.0
+) -> list[dict]:
+    """Fetch the raw model cards from an OpenAI-compatible /models endpoint.
+
+    Returns the ``data`` list as-is (usually dicts with ``id`` and
+    ``owned_by``, plus whatever provider-specific fields the server adds —
+    vLLM's ``max_model_len``, llama-swap's ``status``, ...), so callers can
+    use metadata beyond the model id.
+    """
+    url = endpoint.rstrip("/") + "/models"
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read())
+    models = data.get("data", data) if isinstance(data, dict) else data
+    if not isinstance(models, list):
+        raise ValueError(f"Unexpected response: {str(data)[:200]}")
+    return models
 
 
 def fetch_models_from_endpoint(
@@ -20,17 +44,164 @@ def fetch_models_from_endpoint(
     known providers, but :func:`probe_endpoint` passes a shorter value
     when scanning many candidate URLs.
     """
-    url = endpoint.rstrip("/") + "/models"
+    models = fetch_model_cards_from_endpoint(endpoint, token, timeout)
+    return sorted(m.get("id", "?") for m in models if isinstance(m, dict))
+
+
+# ---------------------------------------------------------------------------
+# Context-length detection
+# ---------------------------------------------------------------------------
+
+# Model-card fields different OpenAI-compatible servers use to carry the
+# context length (vLLM: max_model_len; llama.cpp forks / proxies:
+# context_length / max_context_length).
+_CONTEXT_CARD_KEYS = ("max_model_len", "context_length", "max_context_length", "n_ctx")
+
+
+def _root_url(endpoint: str) -> str:
+    """Provider base URL with any trailing ``/v1`` stripped."""
+    base = endpoint.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")].rstrip("/")
+    return base
+
+
+def _get_json(url: str, token: str, timeout: float) -> object:
     headers: dict[str, str] = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read())
-    models = data.get("data", data) if isinstance(data, dict) else data
-    if not isinstance(models, list):
-        raise ValueError(f"Unexpected response: {str(data)[:200]}")
-    return sorted(m.get("id", "?") for m in models if isinstance(m, dict))
+        return json.loads(resp.read())
+
+
+def _positive_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _llama_cpp_props_context(props: dict) -> int | None:
+    """n_ctx from a llama.cpp /props document (n_ctx or n_ctx_train)."""
+    dgs = props.get("default_generation_settings")
+    if isinstance(dgs, dict):
+        n_ctx = _positive_int(dgs.get("n_ctx"))
+        if n_ctx:
+            return n_ctx
+    for key in ("n_ctx", "total_n_ctx"):
+        n_ctx = _positive_int(props.get(key))
+        if n_ctx:
+            return n_ctx
+    return None
+
+
+def fetch_model_contexts(
+    endpoint: str, token: str, timeout: float = 8.0
+) -> dict[str, int]:
+    """Best-effort per-model context lengths for one provider endpoint.
+
+    Sources, in priority order (per model, first hit wins):
+
+    1. OpenAI model cards carrying a context field — vLLM (``max_model_len``),
+       llama.cpp forks and proxies that pass ``context_length`` through.
+    2. LM Studio's native API (``GET <root>/api/v0/models``): ``context_length``
+       (the user's configured runtime window) falling back to
+       ``max_context_length`` (the model's trained window). Only tried when
+       the OpenAI cards carried nothing.
+    3. llama.cpp-style ``/props`` (``default_generation_settings.n_ctx``).
+       llama-swap answers ``/props?model=<id>`` but only for already-loaded
+       models — querying an unloaded id could trigger a model swap — so
+       llama-swap backends are asked per loaded model (``status`` from the
+       model cards); a plain llama.cpp server gets a single ``/props`` call
+       attributed by ``model_path``/``model_alias`` match, or applied directly
+       when the provider lists exactly one model.
+
+    Any source failing is ignored (the provider simply reports no contexts).
+    Returns ``{model id: tokens}`` covering only the models detected.
+    """
+    contexts: dict[str, int] = {}
+    try:
+        cards = fetch_model_cards_from_endpoint(endpoint, token, timeout)
+    except Exception:
+        return {}
+
+    model_ids: list[str] = []
+    loaded_ids: list[str] = []
+    is_llama_swap = False
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        mid = card.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        model_ids.append(mid)
+        if card.get("owned_by") == "llama-swap":
+            is_llama_swap = True
+        status = card.get("status")
+        if isinstance(status, dict) and status.get("value") == "loaded":
+            loaded_ids.append(mid)
+        for key in _CONTEXT_CARD_KEYS:
+            ctx = _positive_int(card.get(key))
+            if ctx:
+                contexts[mid] = ctx
+                break
+
+    root = _root_url(endpoint)
+
+    # 2. LM Studio native API (not a llama-swap proxy).
+    if not contexts and not is_llama_swap:
+        try:
+            data = _get_json(f"{root}/api/v0/models", token, timeout)
+            entries = data.get("data", []) if isinstance(data, dict) else []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                mid = entry.get("id")
+                if not isinstance(mid, str):
+                    continue
+                for key in ("context_length", "max_context_length"):
+                    ctx = _positive_int(entry.get(key))
+                    if ctx:
+                        contexts[mid] = ctx
+                        break
+        except Exception:
+            pass
+
+    # 3. llama.cpp /props.
+    if is_llama_swap:
+        for mid in loaded_ids:
+            if mid in contexts:
+                continue
+            try:
+                props = _get_json(
+                    f"{root}/props?model={urllib.parse.quote(mid, safe='')}",
+                    token,
+                    timeout,
+                )
+            except Exception:
+                continue
+            if not isinstance(props, dict):
+                continue
+            ctx = _llama_cpp_props_context(props)
+            if ctx:
+                contexts[mid] = ctx
+    elif not contexts:
+        try:
+            props = _get_json(f"{root}/props", token, timeout)
+        except Exception:
+            props = None
+        if isinstance(props, dict):
+            ctx = _llama_cpp_props_context(props)
+            if ctx:
+                if len(model_ids) == 1:
+                    contexts[model_ids[0]] = ctx
+                else:
+                    blob = (
+                        str(props.get("model_path", ""))
+                        + str(props.get("model_alias", ""))
+                    ).lower()
+                    for mid in model_ids:
+                        if mid.lower() in blob:
+                            contexts[mid] = ctx
+    return contexts
 
 
 # Common ports for LLM servers (ordered by likelihood for auto-probing)

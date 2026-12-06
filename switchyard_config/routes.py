@@ -322,6 +322,9 @@ def parse_routes_text(
         if "target" in rcfg:
             route.target = _resolve("target")
 
+        # common to all route types: advertised context length
+        _str_field("context_window", "context_window")
+
         # random (targets list also used by llm_classifier custom mode)
         if "targets" in rcfg and isinstance(rcfg["targets"], list):
             route.targets = [_resolve_target(t, target_to_model) for t in rcfg["targets"]]
@@ -889,6 +892,12 @@ def generate_toml(s: ConfigState) -> str:
                     if _parse_bool(route.message_hash_fallback, False):
                         cb["message_hash_fallback"] = True
                     r["classifier"] = cb
+        # context_window is a common route key in the server schema (every
+        # route type may advertise it), so it is emitted here rather than in
+        # each type's handler/fallback branch.
+        cw = route.context_window.strip()
+        if cw:
+            r["context_window"] = int(cw)
         routes[route.name] = r
     if routes:
         doc["routes"] = routes
