@@ -33,24 +33,24 @@ The server image builds from upstream's root Dockerfile: `main` and `sha-<commit
 
 For local development or clusters that cannot reach ghcr.io, build and push the images yourself. On any cluster whose nodes cannot see your local Docker daemon you must push them to a registry the cluster can reach and point the chart at it.
 
-1. **Build** (from the repo root). Tag the configurator to match the chart's `appVersion` (currently `v0.2.7`); tag the server to match whatever you set as `switchyard.image.tag`. The server binary builds from the pinned upstream tag (`v0.2.0`):
+1. **Build** (from the repo root). Tag the configurator to match the chart's `appVersion` (currently `v0.2.20`); tag the server to match whatever you set as `switchyard.image.tag`. The server binary builds from the pinned upstream tag (`v0.4.0`):
    ```bash
    # Switchyard server: multi-stage Rust build of the pinned upstream tag
-   docker build -t nemo-switchyard:v0.2.7 switchyard/
+   docker build -t nemo-switchyard:v0.4.0 switchyard/
 
    # Configurator: the build context is the repo root (-f), because the
    # image also copies the shared switchyard_config/ package
-   docker build -f configurator/Dockerfile -t nemo-switchyard-configurator:v0.2.7 .
+   docker build -f configurator/Dockerfile -t nemo-switchyard-configurator:v0.2.20 .
    ```
    Build a different upstream release with `--build-arg SWITCHYARD_VERSION=<git-tag>` (see `switchyard/Dockerfile`).
 
 2. **Push** both images to a registry your cluster can reach:
    ```bash
    REGISTRY=ghcr.io/your-org
-   docker tag  nemo-switchyard:v0.2.7              $REGISTRY/nemo-switchyard:v0.2.7
-   docker tag  nemo-switchyard-configurator:v0.2.7 $REGISTRY/nemo-switchyard-configurator:v0.2.7
-   docker push $REGISTRY/nemo-switchyard:v0.2.7
-   docker push $REGISTRY/nemo-switchyard-configurator:v0.2.7
+   docker tag  nemo-switchyard:v0.4.0              $REGISTRY/nemo-switchyard:v0.4.0
+   docker tag  nemo-switchyard-configurator:v0.2.20 $REGISTRY/nemo-switchyard-configurator:v0.2.20
+   docker push $REGISTRY/nemo-switchyard:v0.4.0
+   docker push $REGISTRY/nemo-switchyard-configurator:v0.2.20
    ```
 
 3. **Point the chart at them** via a values file (see the [switchyard-helm README](https://github.com/macintoshme/switchyard-helm#values) for the full values reference):
@@ -59,7 +59,7 @@ For local development or clusters that cannot reach ghcr.io, build and push the 
      image:
        registry: ghcr.io/your-org
        repository: nemo-switchyard
-       tag: v0.2.7        # empty = chart appVersion
+       tag: v0.4.0
    configurator:
      image:
        registry: ghcr.io/your-org

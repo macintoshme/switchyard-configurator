@@ -9,8 +9,10 @@
 #   RUST_VERSION        - rust toolchain image tag (must satisfy rust-toolchain.toml)
 #   SWITCHYARD_VERSION  - upstream git tag / branch to build
 
-ARG RUST_VERSION=1.96.1
-ARG SWITCHYARD_VERSION=v0.2.0
+# RUST_VERSION must satisfy the rust-toolchain.toml of the pinned tag
+# (v0.4.0 pins channel "1.99").
+ARG RUST_VERSION=1.99
+ARG SWITCHYARD_VERSION=v0.4.0
 
 FROM rust:${RUST_VERSION}-bookworm AS builder
 ARG SWITCHYARD_VERSION

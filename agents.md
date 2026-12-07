@@ -3,7 +3,7 @@
 This repository builds the **FastAPI configurator** for NVIDIA NeMo
 Switchyard and the shared Python package it uses. The upstream Switchyard
 source is vendored under `switchyard/` and built from a pinned tag
-(`v0.2.0`); the configurator under `configurator/` edits `routes.toml`
+(`v0.4.0`); the configurator under `configurator/` edits `routes.toml`
 through the `ConfigMap` installed by the Helm chart.
 
 ## Goals
