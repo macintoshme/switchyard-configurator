@@ -32,6 +32,7 @@ from switchyard_config.models import (
     ROUTE_EXTRA_FIELDS,
     ROUTE_TYPE_KEYS,
     ROUTE_TYPES,
+    VGR_ACTIVE_APPROVAL,
     ConfigState,
     DecisionClient,
     DecisionTarget,
@@ -121,6 +122,9 @@ def route_targets_summary(r: Route) -> str:
             f"judge={r.stage_classifier_target}, cap={r.capable_target}, "
             f"eff={r.efficient_target}"
         )
+    if r.type == "vgr":
+        judge = r.vgr_judge_target or r.efficient_target
+        return f"eff={r.efficient_target}, cap={r.capable_target}, judge={judge}, mode={r.vgr_mode}"
     return "(unknown)"
 
 
@@ -177,6 +181,21 @@ def route_to_dict(r: Route) -> dict:
         "capable_hold_turns": r.capable_hold_turns,
         "efficient_hold_turns": r.efficient_hold_turns,
         "unmatched_steps": r.unmatched_steps,
+        "vgr_judge_target": r.vgr_judge_target,
+        "vgr_capable_judge_target": r.vgr_capable_judge_target,
+        "vgr_mode": r.vgr_mode,
+        "vgr_active_approval": r.vgr_active_approval,
+        "vgr_deadline_seconds": r.vgr_deadline_seconds,
+        "vgr_bounded_efficient": r.vgr_bounded_efficient,
+        "vgr_task_typing": r.vgr_task_typing,
+        "vgr_breaker_threshold": r.vgr_breaker_threshold,
+        "vgr_breaker_cooldown_seconds": r.vgr_breaker_cooldown_seconds,
+        "vgr_confirmed_recovery_min_clean_tail": r.vgr_confirmed_recovery_min_clean_tail,
+        "vgr_agentic_handoff": r.vgr_agentic_handoff,
+        "vgr_compact_handoff": r.vgr_compact_handoff,
+        "vgr_efficient_turn_budget_seconds": r.vgr_efficient_turn_budget_seconds,
+        "vgr_latch_escalation": r.vgr_latch_escalation,
+        "vgr_efficient_supports_attachments": r.vgr_efficient_supports_attachments,
         "decision_cutoff": r.decision_cutoff,
         "decision_apply_cutoff_to": r.decision_apply_cutoff_to,
         "decision_instructions": r.decision_instructions,
@@ -325,6 +344,24 @@ def route_from_dict(d: dict) -> Route:
         capable_hold_turns=_str(d.get("capable_hold_turns")),
         efficient_hold_turns=_str(d.get("efficient_hold_turns")),
         unmatched_steps=_str(d.get("unmatched_steps")),
+        vgr_judge_target=_str(d.get("vgr_judge_target")),
+        vgr_capable_judge_target=_str(d.get("vgr_capable_judge_target")),
+        vgr_mode=_str(d.get("vgr_mode"), "off"),
+        vgr_active_approval=_str(d.get("vgr_active_approval")),
+        vgr_deadline_seconds=_str(d.get("vgr_deadline_seconds")),
+        vgr_bounded_efficient=_str(d.get("vgr_bounded_efficient"), "true"),
+        vgr_task_typing=_str(d.get("vgr_task_typing"), "true"),
+        vgr_breaker_threshold=_str(d.get("vgr_breaker_threshold")),
+        vgr_breaker_cooldown_seconds=_str(d.get("vgr_breaker_cooldown_seconds")),
+        vgr_confirmed_recovery_min_clean_tail=_str(
+            d.get("vgr_confirmed_recovery_min_clean_tail")),
+        vgr_agentic_handoff=_str(d.get("vgr_agentic_handoff"), "false"),
+        vgr_compact_handoff=_str(d.get("vgr_compact_handoff"), "false"),
+        vgr_efficient_turn_budget_seconds=_str(
+            d.get("vgr_efficient_turn_budget_seconds")),
+        vgr_latch_escalation=_str(d.get("vgr_latch_escalation"), "false"),
+        vgr_efficient_supports_attachments=_str(
+            d.get("vgr_efficient_supports_attachments"), "false"),
         decision_cutoff=_str(d.get("decision_cutoff")),
         decision_apply_cutoff_to=_str(d.get("decision_apply_cutoff_to")),
         decision_instructions=_str(d.get("decision_instructions")),
@@ -706,6 +743,50 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
         minimum=0, maximum=2,
     ):
         return err
+    # VGR (verification-gated routing): the server refuses mode = active
+    # without the exact approval token, compact_handoff without agentic
+    # handoff, and identical serving tiers; deadlines must be positive.
+    if r.type == "vgr":
+        if not r.efficient_target or not r.capable_target:
+            return "VGR routes require an efficient and a capable tier"
+        if err := _validate_enum(
+            r.vgr_mode, "VGR mode", ("off", "evaluate", "shadow", "active")
+        ):
+            return err
+        if r.vgr_mode == "active" and r.vgr_active_approval != VGR_ACTIVE_APPROVAL:
+            return (
+                "mode = active requires active_approval = "
+                f'"{VGR_ACTIVE_APPROVAL}" (server-enforced)'
+            )
+        if _truthy(r.vgr_compact_handoff) and not _truthy(r.vgr_agentic_handoff):
+            return "compact_handoff requires agentic_handoff = true"
+        for val, label in (
+            (r.vgr_deadline_seconds, "VGR deadline seconds"),
+            (r.vgr_breaker_cooldown_seconds, "VGR breaker cooldown seconds"),
+            (r.vgr_efficient_turn_budget_seconds, "VGR turn budget seconds"),
+        ):
+            if err := _run_validator(validate_float_field, val, label, minimum=0.0):
+                return err
+            if val.strip() and float(val) <= 0:
+                return f"{label} must be greater than 0"
+        if err := _run_validator(
+            validate_int_field, r.vgr_breaker_threshold,
+            "VGR breaker threshold", minimum=1,
+        ):
+            return err
+        if err := _run_validator(
+            validate_int_field, r.vgr_confirmed_recovery_min_clean_tail,
+            "VGR confirmed recovery clean tail", minimum=0,
+        ):
+            return err
+        if r.efficient_target and r.capable_target and (
+            resolve_model_ref(state, r.efficient_target)
+            == resolve_model_ref(state, r.capable_target)
+        ):
+            return (
+                "VGR capable and efficient tiers must be different models "
+                "(the server rejects identical tier targets for vgr)"
+            )
     if not state.selected_models:
         return "No models available - configure providers and select models first"
     if r.id and r.id in r.model_refs():

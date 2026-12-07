@@ -25,6 +25,8 @@ const ROUTE_TYPE_DESCRIPTIONS = {
     "An executor target runs, then an advisor reviews its output; gates further execution after max reviews or stall turns. The advisor is judge-only and never a routing destination.",
   composite:
     "Composes an LLM classifier with a stage router: the classifier picks the tier per user turn (or once per session), and the stage router runs the tool-execution loop on its own signals until the next user turn.",
+  vgr:
+    "Verification-Gated Routing: the efficient tier answers, a judge verifies the candidate answer, and failures fall back to the capable tier. Tool errors escalate earlier and a circuit breaker pauses verification while the efficient tier is unhealthy. Roll out with mode = shadow, then evaluate, then active.",
 };
 
 const ROUTE_TYPES = [
@@ -36,6 +38,7 @@ const ROUTE_TYPES = [
   ["stage_router", "Stage Router"],
   ["advisor", "Advisor Gate"],
   ["composite", "Composite (Classifier -> Stage)"],
+  ["vgr", "Verification-Gated Routing"],
 ];
 
 const SECTION_FOR_TYPE = {
@@ -47,6 +50,7 @@ const SECTION_FOR_TYPE = {
   stage_router: ["stage_router"],
   advisor: ["advisor"],
   composite: ["composite"],
+  vgr: ["vgr"],
 };
 
 // Capability flags recognized by the Models tab. Keys mirror upstream
@@ -758,6 +762,9 @@ function refsFor(r) {
       return [r.classifier_target, ...(r.targets || []), r.default_target].filter(Boolean);
     case "composite":
       return [r.stage_classifier_target, r.capable_target, r.efficient_target].filter(Boolean);
+    case "vgr":
+      return [r.efficient_target, r.capable_target, r.vgr_judge_target,
+              r.vgr_capable_judge_target].filter(Boolean);
     default: {
       const keys = ["classifier_target", "weak_target", "strong_target", "capable_target", "efficient_target", "executor_target", "advisor_target"];
       return keys.map((k) => r[k]).filter(Boolean);
@@ -1373,6 +1380,24 @@ function openRouteModal(route, index) {
   setVal("r-comp-handoff-esc", v("handoff_escalation_note", ""));
   setVal("r-comp-handoff-deesc", v("handoff_deescalation_note", ""));
   setCheck("r-comp-handoff-only", v("handoff_only_on_wrong_signal_escalation", "true"));
+  // vgr (serving tiers reuse the stage fields: capable/efficient_target)
+  setSelectVal("r-vgr-efficient", v("efficient_target", ""));
+  setSelectVal("r-vgr-capable", v("capable_target", ""));
+  setSelectVal("r-vgr-judge", v("vgr_judge_target", ""));
+  setSelectVal("r-vgr-capable-judge", v("vgr_capable_judge_target", ""));
+  setVal("r-vgr-mode", v("vgr_mode", "off"));
+  setVal("r-vgr-active-approval", v("vgr_active_approval", ""));
+  setVal("r-vgr-deadline", v("vgr_deadline_seconds", ""));
+  setCheck("r-vgr-bounded", v("vgr_bounded_efficient", "true"));
+  setCheck("r-vgr-typing", v("vgr_task_typing", "true"));
+  setCheck("r-vgr-latch", v("vgr_latch_escalation", "false"));
+  setCheck("r-vgr-agentic", v("vgr_agentic_handoff", "false"));
+  setCheck("r-vgr-compact", v("vgr_compact_handoff", "false"));
+  setCheck("r-vgr-attach", v("vgr_efficient_supports_attachments", "false"));
+  setVal("r-vgr-breaker-threshold", v("vgr_breaker_threshold", ""));
+  setVal("r-vgr-breaker-cooldown", v("vgr_breaker_cooldown_seconds", ""));
+  setVal("r-vgr-recovery-tail", v("vgr_confirmed_recovery_min_clean_tail", ""));
+  setVal("r-vgr-turn-budget", v("vgr_efficient_turn_budget_seconds", ""));
 
   document.getElementById("r-type-desc").textContent = ROUTE_TYPE_DESCRIPTIONS[ROUTE.type] || "";
   renderRouteType();
@@ -1381,7 +1406,8 @@ function openRouteModal(route, index) {
 
 function renderRouteType() {
   // Hide all sections except the one for the current type
-  for (const sec of ["passthrough", "random", "llm_classifier_capability", "llm_classifier_escalation", "llm_classifier_custom", "stage_router", "advisor", "composite"]) {
+  const sections = new Set(Object.values(SECTION_FOR_TYPE).flat());
+  for (const sec of sections) {
     document.getElementById(`sec-${sec}`).classList.toggle("hidden", sec !== ROUTE.type);
   }
   document.getElementById("r-type-desc").textContent = ROUTE_TYPE_DESCRIPTIONS[ROUTE.type] || "";
@@ -1725,6 +1751,25 @@ function routePayload() {
       p.decision_cutoff = getVal("r-comp-dec-cutoff");
       p.decision_apply_cutoff_to = getVal("r-comp-dec-apply");
       p.decision_instructions = getVal("r-comp-dec-instructions");
+      break;
+    case "vgr":
+      p.efficient_target = selVal("r-vgr-efficient");
+      p.capable_target = selVal("r-vgr-capable");
+      p.vgr_judge_target = selVal("r-vgr-judge");
+      p.vgr_capable_judge_target = selVal("r-vgr-capable-judge");
+      p.vgr_mode = getVal("r-vgr-mode");
+      p.vgr_active_approval = getVal("r-vgr-active-approval");
+      p.vgr_deadline_seconds = getVal("r-vgr-deadline");
+      p.vgr_bounded_efficient = getCheck("r-vgr-bounded");
+      p.vgr_task_typing = getCheck("r-vgr-typing");
+      p.vgr_latch_escalation = getCheck("r-vgr-latch");
+      p.vgr_agentic_handoff = getCheck("r-vgr-agentic");
+      p.vgr_compact_handoff = getCheck("r-vgr-compact");
+      p.vgr_efficient_supports_attachments = getCheck("r-vgr-attach");
+      p.vgr_breaker_threshold = getVal("r-vgr-breaker-threshold");
+      p.vgr_breaker_cooldown_seconds = getVal("r-vgr-breaker-cooldown");
+      p.vgr_confirmed_recovery_min_clean_tail = getVal("r-vgr-recovery-tail");
+      p.vgr_efficient_turn_budget_seconds = getVal("r-vgr-turn-budget");
       break;
   }
   return p;

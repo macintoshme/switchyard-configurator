@@ -601,6 +601,77 @@
             </div>
           </details>
         </div>
+
+        <div id="sec-vgr" class="sec hidden">
+          <p class="help">The efficient tier answers, a judge verifies the candidate answer, and failures fall back to the capable tier. Tool errors escalate earlier; a circuit breaker pauses verification while the efficient tier is unhealthy. Roll out with <code>shadow</code> (verify and log only), then <code>evaluate</code>, then <code>active</code>.</p>
+          <div class="grid2">
+            <div><label>Efficient tier (serves)</label><div id="r-vgr-efficient"></div></div>
+            <div><label>Capable tier (fallback)</label><div id="r-vgr-capable"></div></div>
+          </div>
+          <div class="grid2">
+            <div><label>Verifier judge (blank = efficient tier)</label><div id="r-vgr-judge"></div></div>
+            <div><label>Capable-tier judge (blank = no confirmation)</label><div id="r-vgr-capable-judge"></div></div>
+          </div>
+          <div class="grid2">
+            <label>Serving mode
+              <select id="r-vgr-mode">
+                <option value="off">off — serve efficient, no verification</option>
+                <option value="evaluate">evaluate — verify, no serving effect</option>
+                <option value="shadow">shadow — verify and log, keep serving efficient</option>
+                <option value="active">active — verification gates serving</option>
+              </select>
+            </label>
+            <label>Verification deadline (seconds)
+              <input id="r-vgr-deadline" type="number" step="0.5" min="0.1" placeholder="30" />
+            </label>
+          </div>
+          <label>Active-mode approval token (required only for <code>active</code>)
+            <input id="r-vgr-active-approval" type="text" placeholder="prospective-validation-and-canary-approved" />
+          </label>
+          <div class="bool-row">
+            <input type="checkbox" id="r-vgr-bounded" checked />
+            <label for="r-vgr-bounded">bounded_efficient (enforce deadline & turn budget; default true)</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-vgr-typing" checked />
+            <label for="r-vgr-typing">task_typing (classify the task to steer verification; default true)</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-vgr-latch" />
+            <label for="r-vgr-latch">latch_escalation (stay on capable after a failure)</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-vgr-agentic" />
+            <label for="r-vgr-agentic">agentic_handoff (hand agent loops to the capable tier)</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-vgr-compact" />
+            <label for="r-vgr-compact">compact_handoff (summarized handoff; requires agentic_handoff)</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-vgr-attach" />
+            <label for="r-vgr-attach">efficient_supports_attachments (else attachments always escalate)</label>
+          </div>
+          <details class="advanced">
+            <summary>Advanced: circuit breaker, recovery tail, turn budget</summary>
+            <div class="grid2">
+              <label>Breaker threshold (consecutive failures)
+                <input id="r-vgr-breaker-threshold" type="number" step="1" min="1" placeholder="5" />
+              </label>
+              <label>Breaker cooldown (seconds)
+                <input id="r-vgr-breaker-cooldown" type="number" step="1" min="0.1" placeholder="30" />
+              </label>
+            </div>
+            <div class="grid2">
+              <label>Clean turns to confirm recovery
+                <input id="r-vgr-recovery-tail" type="number" step="1" min="0" placeholder="unset" />
+              </label>
+              <label>Efficient turn budget (seconds / session)
+                <input id="r-vgr-turn-budget" type="number" step="1" min="0.1" placeholder="unset" />
+              </label>
+            </div>
+          </details>
+        </div>
       </div>
       <div class="modal-foot">
         <button class="btn ghost" data-close="route-modal">Cancel</button>

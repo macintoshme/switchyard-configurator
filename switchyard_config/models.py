@@ -48,6 +48,7 @@ ROUTE_TYPES: list[tuple[str, str, str]] = [
     ("Stage Router", "stage_router", ""),
     ("Advisor Gate", "advisor", ""),
     ("Composite (Classifier -> Stage)", "composite", ""),
+    ("Verification-Gated Routing", "vgr", ""),
 ]
 
 # Internal type keys used in Route.type (one per ROUTE_TYPES entry)
@@ -60,6 +61,7 @@ ROUTE_TYPE_KEYS: list[str] = [
     "stage_router",
     "advisor",
     "composite",
+    "vgr",
 ]
 
 # One-paragraph summary of each route type, shown in the form when the user
@@ -120,7 +122,18 @@ ROUTE_TYPE_DESCRIPTIONS: dict[str, str] = {
         "where the opening prompt and the tool loop each warrant their own "
         "routing decision."
     ),
+    "vgr": (
+        "Verification-Gated Routing: the efficient tier answers, a judge "
+        "verifies the candidate answer, and failures fall back to the "
+        "capable tier. Tool errors escalate earlier and a circuit breaker "
+        "pauses verification while the efficient tier is unhealthy. Roll "
+        "out with mode = shadow, then evaluate, then active."
+    ),
 }
+
+# mode = "active" is refused by the server unless active_approval matches
+# this token verbatim (crates/libsy/src/algorithms/vgr/config.rs).
+VGR_ACTIVE_APPROVAL = "prospective-validation-and-canary-approved"
 
 
 @dataclass
@@ -224,6 +237,25 @@ class Route:
     reviewer_system_prompt: str = ""  # overrides APPROVE/REDO contract
     redo_feedback_prefix: str = ""  # overrides prefix before a REDO plan
 
+    # --- vgr (Verification-Gated Routing) ---
+    # efficient_target / capable_target double as the serving tiers here
+    # (the server hard-errors when they resolve to the same model).
+    vgr_judge_target: str = ""  # efficient-tier verifier; default: that tier
+    vgr_capable_judge_target: str = ""  # unset removes capable confirmation
+    vgr_mode: str = "off"  # off|evaluate|shadow|active
+    vgr_active_approval: str = ""  # must equal VGR_ACTIVE_APPROVAL in active
+    vgr_deadline_seconds: str = ""  # per-request verification deadline; 30
+    vgr_bounded_efficient: str = "true"  # false disables deadline + budget
+    vgr_task_typing: str = "true"  # type the task to steer verification
+    vgr_breaker_threshold: str = ""  # consecutive failures to trip; 5
+    vgr_breaker_cooldown_seconds: str = ""  # breaker open time; 30
+    vgr_confirmed_recovery_min_clean_tail: str = ""  # clean turns to close
+    vgr_agentic_handoff: str = "false"  # hand agent loops to capable tier
+    vgr_compact_handoff: str = "false"  # requires agentic_handoff
+    vgr_efficient_turn_budget_seconds: str = ""  # per-session efficient cap
+    vgr_latch_escalation: str = "false"  # keep escalated after a failure
+    vgr_efficient_supports_attachments: str = "false"  # else attachments escalate
+
     # --- Decision judge (v0.4.0) ---
     # When the classifier's judge is a decision target ([decision_targets],
     # not an LLM), this table tunes the choice question. It is emitted for
@@ -302,6 +334,12 @@ class Route:
             # classifier judge + stage capable/efficient tiers
             refs = [self.stage_classifier_target,
                     self.capable_target, self.efficient_target]
+            return list(dict.fromkeys(r for r in refs if r))
+        if self.type == "vgr":
+            # serving tiers + verifiers; a verifier may name a tier again
+            # (judge defaults to the efficient tier), so dedupe refs.
+            refs = [self.efficient_target, self.capable_target,
+                    self.vgr_judge_target, self.vgr_capable_judge_target]
             return list(dict.fromkeys(r for r in refs if r))
         return []
 

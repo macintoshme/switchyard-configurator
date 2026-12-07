@@ -222,6 +222,13 @@ _KNOWN_ROUTE_KEYS = frozenset({
     "capable_hold_turns", "efficient_hold_turns",
     # alias spellings normalized onto confidence_threshold / recent_turn_window
     "efficient_first_threshold", "recent_window", "threshold",
+    # vgr (flat keys, all in the route table)
+    "judge_target", "capable_judge_target", "active_approval",
+    "deadline_seconds", "bounded_efficient", "task_typing",
+    "breaker_threshold", "breaker_cooldown_seconds",
+    "confirmed_recovery_min_clean_tail", "agentic_handoff", "compact_handoff",
+    "efficient_turn_budget_seconds", "latch_escalation",
+    "efficient_supports_attachments",
 })
 # Keys read inside the modeled sub-tables (classifier / stage_router judge
 # block, escalation table, handoff_notes table, policy table, composite
@@ -276,9 +283,9 @@ def _route_extras(rcfg: dict, internal_type: str) -> dict:
     Includes unknown keys (e.g. composite profile tables ``efficient`` /
     ``capable``, v0.4.0 ``eligibility``/``infra``) and known keys that were
     present with an unexpected type and therefore skipped. Route types the
-    configurator does not model (e.g. ``vgr``) keep *everything* except the
-    identity keys: their fields are not emitted by the serializer, so the
-    raw payload is the only faithful representation.
+    configurator does not model keep *everything* except the identity keys:
+    their fields are not emitted by the serializer, so the raw payload is
+    the only faithful representation.
     """
     if internal_type not in ROUTE_TYPE_KEYS:
         return {k: v for k, v in rcfg.items() if k not in ("id", "type", "mode")}
@@ -547,9 +554,10 @@ def parse_routes_text(
 
         route = Route(name=rname, id=rid, type=internal_type)
         if internal_type not in ROUTE_TYPE_KEYS:
-            # Unmodeled route type (e.g. "vgr"): remember the raw TOML
-            # type/mode so a save re-emits them, and carry the rest of the
-            # table through route.extra (see _route_extras).
+            # Unmodeled route type (e.g. one added after this configurator
+            # was built): remember the raw TOML type/mode so a save re-emits
+            # them, and carry the rest of the table through route.extra (see
+            # _route_extras).
             route.raw_type = rtype
             if isinstance(rmode, str):
                 route.raw_mode = rmode
@@ -681,6 +689,34 @@ def parse_routes_text(
                 route.handoff_only_on_wrong_signal_escalation = str(
                     hn["only_on_wrong_signal_escalation"]
                 ).lower()
+
+        # vgr: flat keys; capable/efficient tiers were read by the block
+        # above (stage_cfg is the route table for non-composite types).
+        if internal_type == "vgr":
+            if "judge_target" in rcfg:
+                route.vgr_judge_target = _resolve("judge_target")
+            if "capable_judge_target" in rcfg:
+                route.vgr_capable_judge_target = _resolve("capable_judge_target")
+            _str_field("vgr_mode", "mode")
+            _str_field("vgr_active_approval", "active_approval")
+            _str_field("vgr_deadline_seconds", "deadline_seconds")
+            for field, key, default in (
+                ("vgr_bounded_efficient", "bounded_efficient", "true"),
+                ("vgr_task_typing", "task_typing", "true"),
+                ("vgr_agentic_handoff", "agentic_handoff", "false"),
+                ("vgr_compact_handoff", "compact_handoff", "false"),
+                ("vgr_latch_escalation", "latch_escalation", "false"),
+                ("vgr_efficient_supports_attachments",
+                 "efficient_supports_attachments", "false"),
+            ):
+                if key in rcfg:
+                    setattr(route, field, str(rcfg[key]).lower())
+            _str_field("vgr_breaker_threshold", "breaker_threshold")
+            _str_field("vgr_breaker_cooldown_seconds", "breaker_cooldown_seconds")
+            _str_field("vgr_confirmed_recovery_min_clean_tail",
+                       "confirmed_recovery_min_clean_tail")
+            _str_field("vgr_efficient_turn_budget_seconds",
+                       "efficient_turn_budget_seconds")
 
         # stage_router / composite classifier fallback block
         cb = None
@@ -1317,6 +1353,50 @@ def generate_toml(s: ConfigState) -> str:
                     r["reviewer_system_prompt"] = route.reviewer_system_prompt
                 if route.redo_feedback_prefix.strip():
                     r["redo_feedback_prefix"] = route.redo_feedback_prefix
+
+            elif route.type == "vgr":
+                # All keys are flat in the route table; vgr accepts no
+                # sub-tables and no picker/classifier/stage keys.
+                if route.efficient_target:
+                    r["efficient_target"] = tn(route.efficient_target)
+                if route.capable_target:
+                    r["capable_target"] = tn(route.capable_target)
+                if route.vgr_judge_target.strip():
+                    r["judge_target"] = tn(route.vgr_judge_target)
+                if route.vgr_capable_judge_target.strip():
+                    r["capable_judge_target"] = tn(route.vgr_capable_judge_target)
+                if route.vgr_mode.strip() and route.vgr_mode != "off":
+                    r["mode"] = route.vgr_mode
+                if route.vgr_mode == "active" and route.vgr_active_approval.strip():
+                    r["active_approval"] = route.vgr_active_approval
+                if route.vgr_deadline_seconds.strip():
+                    r["deadline_seconds"] = float(route.vgr_deadline_seconds)
+                if not _parse_bool(route.vgr_bounded_efficient, True):
+                    r["bounded_efficient"] = False
+                if not _parse_bool(route.vgr_task_typing, True):
+                    r["task_typing"] = False
+                if route.vgr_breaker_threshold.strip():
+                    r["breaker_threshold"] = int(route.vgr_breaker_threshold)
+                if route.vgr_breaker_cooldown_seconds.strip():
+                    r["breaker_cooldown_seconds"] = float(
+                        route.vgr_breaker_cooldown_seconds
+                    )
+                if route.vgr_confirmed_recovery_min_clean_tail.strip():
+                    r["confirmed_recovery_min_clean_tail"] = int(
+                        route.vgr_confirmed_recovery_min_clean_tail
+                    )
+                if _parse_bool(route.vgr_agentic_handoff, False):
+                    r["agentic_handoff"] = True
+                if _parse_bool(route.vgr_compact_handoff, False):
+                    r["compact_handoff"] = True
+                if route.vgr_efficient_turn_budget_seconds.strip():
+                    r["efficient_turn_budget_seconds"] = float(
+                        route.vgr_efficient_turn_budget_seconds
+                    )
+                if _parse_bool(route.vgr_latch_escalation, False):
+                    r["latch_escalation"] = True
+                if _parse_bool(route.vgr_efficient_supports_attachments, False):
+                    r["efficient_supports_attachments"] = True
 
             elif route.type == "composite":
                 stage_block: dict[str, object] = {}
