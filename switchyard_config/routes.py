@@ -218,6 +218,10 @@ _KNOWN_ROUTE_KEYS = frozenset({
     "gate_min_tool_results", "advisor_max_tokens", "advisor_temperature",
     "transcript_max_chars", "fail_open", "reviewer_system_prompt",
     "redo_feedback_prefix", "stage", "decision",
+    "unmatched_steps", "capable_first_threshold",
+    "capable_hold_turns", "efficient_hold_turns",
+    # alias spellings normalized onto confidence_threshold / recent_turn_window
+    "efficient_first_threshold", "recent_window", "threshold",
 })
 # Keys read inside the modeled sub-tables (classifier / stage_router judge
 # block, escalation table, handoff_notes table, policy table, composite
@@ -235,7 +239,12 @@ _POLICY_KEYS = frozenset({"type", "selector"})
 _STAGE_KEYS = frozenset({
     "capable_target", "efficient_target", "picker", "confidence_threshold",
     "recent_turn_window", "capable_system_prompt", "efficient_system_prompt",
-    "handoff_notes", "classifier",
+    "handoff_notes", "classifier", "capable_first_threshold",
+    "capable_hold_turns", "efficient_hold_turns",
+    # serde aliases / docs spellings the loader normalizes onto the modeled
+    # fields; consuming them keeps them out of stage_extra (emitting both an
+    # alias and its canonical key would be a duplicate field).
+    "efficient_first_threshold", "recent_window", "threshold",
 })
 # v0.4.0 decision-model tables. The decision sub-table's choices list is
 # not modeled by the UI and rides in Route.decision_extra.
@@ -594,6 +603,7 @@ def parse_routes_text(
             route.default_target = _resolve("default_target")
         _str_field("base_threshold", "base_threshold")
         _str_field("threshold_step", "threshold_step")
+        _str_field("unmatched_steps", "unmatched_steps")
         _str_field("classify_trigger", "classify_trigger")
         if "message_hash_fallback" in rcfg:
             route.message_hash_fallback = str(rcfg["message_hash_fallback"]).lower()
@@ -640,8 +650,23 @@ def parse_routes_text(
             route.picker = str(stage_cfg["picker"])
         if "confidence_threshold" in stage_cfg:
             route.confidence_threshold = str(stage_cfg["confidence_threshold"])
+        else:
+            # docs / serde alias spellings, normalized onto the modeled field
+            # (emitting both would be a duplicate field to the server).
+            for alias in ("efficient_first_threshold", "threshold"):
+                if alias in stage_cfg:
+                    route.confidence_threshold = str(stage_cfg[alias])
+                    break
         if "recent_turn_window" in stage_cfg:
             route.recent_turn_window = str(stage_cfg["recent_turn_window"])
+        elif "recent_window" in stage_cfg:
+            route.recent_turn_window = str(stage_cfg["recent_window"])
+        if "capable_first_threshold" in stage_cfg:
+            route.capable_first_threshold = str(stage_cfg["capable_first_threshold"])
+        if "capable_hold_turns" in stage_cfg:
+            route.capable_hold_turns = str(stage_cfg["capable_hold_turns"])
+        if "efficient_hold_turns" in stage_cfg:
+            route.efficient_hold_turns = str(stage_cfg["efficient_hold_turns"])
         if "capable_system_prompt" in stage_cfg:
             route.capable_system_prompt = str(stage_cfg["capable_system_prompt"])
         if "efficient_system_prompt" in stage_cfg:
@@ -1177,6 +1202,8 @@ def generate_toml(s: ConfigState) -> str:
                     r["base_threshold"] = float(route.base_threshold)
                 if route.threshold_step.strip():
                     r["threshold_step"] = float(route.threshold_step)
+                if route.unmatched_steps.strip():
+                    r["unmatched_steps"] = int(route.unmatched_steps)
                 if route.classify_trigger.strip() and route.classify_trigger != "every_request":
                     r["classify_trigger"] = route.classify_trigger
                 if _parse_bool(route.message_hash_fallback, False):
@@ -1239,9 +1266,15 @@ def generate_toml(s: ConfigState) -> str:
                 r["picker"] = route.picker
                 if route.confidence_threshold.strip():
                     r["confidence_threshold"] = float(route.confidence_threshold)
+                if route.capable_first_threshold.strip():
+                    r["capable_first_threshold"] = float(route.capable_first_threshold)
                 stw = route.recent_turn_window.strip()
                 if stw:
                     r["recent_turn_window"] = int(stw)
+                if route.capable_hold_turns.strip():
+                    r["capable_hold_turns"] = int(route.capable_hold_turns)
+                if route.efficient_hold_turns.strip():
+                    r["efficient_hold_turns"] = int(route.efficient_hold_turns)
                 if route.capable_system_prompt.strip():
                     r["capable_system_prompt"] = route.capable_system_prompt
                 if route.efficient_system_prompt.strip():
@@ -1291,13 +1324,20 @@ def generate_toml(s: ConfigState) -> str:
                     stage_block["capable_target"] = tn(route.capable_target)
                 if route.efficient_target:
                     stage_block["efficient_target"] = tn(route.efficient_target)
-                if route.picker.strip():
-                    stage_block["picker"] = route.picker
+                # No picker here: the composite stage table rejects it (the
+                # classifier supplies the default tier); profiles may carry
+                # their own. A hand-authored stage.picker is normalized away.
                 if route.confidence_threshold.strip():
                     stage_block["confidence_threshold"] = float(route.confidence_threshold)
+                if route.capable_first_threshold.strip():
+                    stage_block["capable_first_threshold"] = float(route.capable_first_threshold)
                 stw = route.recent_turn_window.strip()
                 if stw:
                     stage_block["recent_turn_window"] = int(stw)
+                if route.capable_hold_turns.strip():
+                    stage_block["capable_hold_turns"] = int(route.capable_hold_turns)
+                if route.efficient_hold_turns.strip():
+                    stage_block["efficient_hold_turns"] = int(route.efficient_hold_turns)
                 if route.capable_system_prompt.strip():
                     stage_block["capable_system_prompt"] = route.capable_system_prompt
                 if route.efficient_system_prompt.strip():

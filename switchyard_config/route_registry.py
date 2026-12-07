@@ -173,6 +173,8 @@ class LlmClassifierCapabilityHandler(RouteHandler):
             r["base_threshold"] = float(route.base_threshold)
         if route.threshold_step.strip():
             r["threshold_step"] = float(route.threshold_step)
+        if route.unmatched_steps.strip():
+            r["unmatched_steps"] = int(route.unmatched_steps)
         if route.classify_trigger.strip() and route.classify_trigger != "every_request":
             r["classify_trigger"] = route.classify_trigger
         if route.message_hash_fallback.strip():

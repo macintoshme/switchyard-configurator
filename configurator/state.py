@@ -173,6 +173,10 @@ def route_to_dict(r: Route) -> dict:
         "efficient_target": r.efficient_target,
         "picker": r.picker,
         "confidence_threshold": r.confidence_threshold,
+        "capable_first_threshold": r.capable_first_threshold,
+        "capable_hold_turns": r.capable_hold_turns,
+        "efficient_hold_turns": r.efficient_hold_turns,
+        "unmatched_steps": r.unmatched_steps,
         "decision_cutoff": r.decision_cutoff,
         "decision_apply_cutoff_to": r.decision_apply_cutoff_to,
         "decision_instructions": r.decision_instructions,
@@ -317,6 +321,10 @@ def route_from_dict(d: dict) -> Route:
         efficient_target=_str(d.get("efficient_target")),
         picker=_str(d.get("picker"), "efficient_first"),
         confidence_threshold=_str(d.get("confidence_threshold"), "0.5"),
+        capable_first_threshold=_str(d.get("capable_first_threshold")),
+        capable_hold_turns=_str(d.get("capable_hold_turns")),
+        efficient_hold_turns=_str(d.get("efficient_hold_turns")),
+        unmatched_steps=_str(d.get("unmatched_steps")),
         decision_cutoff=_str(d.get("decision_cutoff")),
         decision_apply_cutoff_to=_str(d.get("decision_apply_cutoff_to")),
         decision_instructions=_str(d.get("decision_instructions")),
@@ -679,6 +687,23 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
     if err := _run_validator(
         validate_float_field, r.decision_cutoff, "Decision cutoff",
         minimum=0.0, maximum=1.0,
+    ):
+        return err
+    # Stage tuning (v0.4.0): thresholds are probabilities; hold turn counts
+    # accept -1 (pin after switching) but nothing below.
+    if err := _run_validator(
+        validate_float_field, r.capable_first_threshold, "Capable-first threshold",
+        minimum=0.0, maximum=1.0,
+    ):
+        return err
+    for val, label in ((r.capable_hold_turns, "Capable hold turns"),
+                       (r.efficient_hold_turns, "Efficient hold turns")):
+        if err := _run_validator(validate_int_field, val, label, minimum=-1):
+            return err
+    # Capability mode: 0/1/2 steps for an unmatched verdict.
+    if err := _run_validator(
+        validate_int_field, r.unmatched_steps, "Unmatched steps",
+        minimum=0, maximum=2,
     ):
         return err
     if not state.selected_models:

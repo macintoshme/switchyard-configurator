@@ -1290,6 +1290,7 @@ function openRouteModal(route, index) {
   setVal("r-cap-rft", v("response_format_type", "json_schema"));
   setVal("r-cap-max-tokens", v("max_output_tokens", "4096"));
   setVal("r-cap-prompt", v("prompt", ""));
+  setVal("r-cap-unmatched-steps", v("unmatched_steps", ""));
   setVal("r-cap-dec-cutoff", v("decision_cutoff", ""));
   setVal("r-cap-dec-apply", v("decision_apply_cutoff_to", ""));
   setVal("r-cap-dec-instructions", v("decision_instructions", ""));
@@ -1318,6 +1319,9 @@ function openRouteModal(route, index) {
   setSelectVal("r-stage-efficient", v("efficient_target", ""));
   setVal("r-stage-picker", v("picker", "efficient_first"));
   setVal("r-stage-confidence", v("confidence_threshold", "0.5"));
+  setVal("r-stage-cap-first-threshold", v("capable_first_threshold", ""));
+  setVal("r-stage-capable-hold", v("capable_hold_turns", ""));
+  setVal("r-stage-efficient-hold", v("efficient_hold_turns", ""));
   setVal("r-stage-window", v("recent_turn_window", ""));
   setVal("r-stage-cap-prompt", v("capable_system_prompt", ""));
   setVal("r-stage-eff-prompt", v("efficient_system_prompt", ""));
@@ -1353,6 +1357,9 @@ function openRouteModal(route, index) {
   setSelectVal("r-comp-capable", v("capable_target", ""));
   setSelectVal("r-comp-efficient", v("efficient_target", ""));
   setVal("r-comp-confidence", v("confidence_threshold", "0.5"));
+  setVal("r-comp-cap-first-threshold", v("capable_first_threshold", ""));
+  setVal("r-comp-capable-hold", v("capable_hold_turns", ""));
+  setVal("r-comp-efficient-hold", v("efficient_hold_turns", ""));
   setVal("r-comp-trigger", v("classify_trigger", "user_turn"));
   setVal("r-comp-dec-cutoff", v("decision_cutoff", ""));
   setVal("r-comp-dec-apply", v("decision_apply_cutoff_to", ""));
@@ -1629,6 +1636,7 @@ function routePayload() {
       p.response_format_type = getVal("r-cap-rft");
       p.max_output_tokens = getVal("r-cap-max-tokens");
       p.prompt = getVal("r-cap-prompt");
+      p.unmatched_steps = getVal("r-cap-unmatched-steps");
       p.decision_cutoff = getVal("r-cap-dec-cutoff");
       p.decision_apply_cutoff_to = getVal("r-cap-dec-apply");
       p.decision_instructions = getVal("r-cap-dec-instructions");
@@ -1661,6 +1669,9 @@ function routePayload() {
       p.efficient_target = selVal("r-stage-efficient");
       p.picker = getVal("r-stage-picker");
       p.confidence_threshold = getVal("r-stage-confidence");
+      p.capable_first_threshold = getVal("r-stage-cap-first-threshold");
+      p.capable_hold_turns = getVal("r-stage-capable-hold");
+      p.efficient_hold_turns = getVal("r-stage-efficient-hold");
       p.recent_turn_window = getVal("r-stage-window");
       p.capable_system_prompt = getVal("r-stage-cap-prompt");
       p.efficient_system_prompt = getVal("r-stage-eff-prompt");
@@ -1698,6 +1709,9 @@ function routePayload() {
       p.capable_target = selVal("r-comp-capable");
       p.efficient_target = selVal("r-comp-efficient");
       p.confidence_threshold = getVal("r-comp-confidence");
+      p.capable_first_threshold = getVal("r-comp-cap-first-threshold");
+      p.capable_hold_turns = getVal("r-comp-capable-hold");
+      p.efficient_hold_turns = getVal("r-comp-efficient-hold");
       p.classify_trigger = getVal("r-comp-trigger");
       p.stage_classifier_base_threshold = getVal("r-comp-cls-threshold");
       p.stage_classifier_threshold_step = getVal("r-comp-cls-step");
@@ -1722,6 +1736,19 @@ function wireRouteModal() {
     const name = document.getElementById("r-name").value.trim();
     if (!id && name) document.getElementById("r-id").value = `switchyard/${name}`;
   });
+  // Plan/Execute preset (upstream stage-router docs): start capable, pin
+  // efficient after the first switch, planning prompt on the capable tier.
+  const preset = document.getElementById("r-stage-preset");
+  if (preset) preset.onclick = () => {
+    setVal("r-stage-picker", "capable_first");
+    setVal("r-stage-confidence", "0");
+    setVal("r-stage-capable-hold", "0");
+    setVal("r-stage-efficient-hold", "-1");
+    const pp = document.getElementById("r-stage-cap-prompt");
+    if (pp && !pp.value.trim())
+      pp.value = "Inspect the task and plan before modifying files.";
+    toast("Plan/Execute preset applied", "Save the route to store it.", "ok");
+  };
   document.getElementById("r-save").onclick = () =>
     busyButton(document.getElementById("r-save"), "Saving...", async () => {
       const body = { route: routePayload() };

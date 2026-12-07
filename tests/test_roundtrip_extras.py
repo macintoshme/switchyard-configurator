@@ -196,11 +196,12 @@ def test_composite_profile_tables_survive():
     quick = doc["routes"]["quick"]
     assert quick["efficient"] == {"picker": "efficient_first", "recent_window": 5}
     assert quick["capable"] == {"capable_system_prompt": "stay focused"}
-    # modeled stage keys and the unmodeled capable_first_threshold coexist
+    # modeled stage keys and the modeled capable_first_threshold coexist
     assert quick["stage"]["confidence_threshold"] == 0.5
     assert quick["stage"]["capable_first_threshold"] == 0.8
-    # picker is modeled on the stage table and must be re-emitted
-    assert quick["stage"]["picker"] == "efficient_first"
+    # the composite stage table accepts no picker upstream (the classifier
+    # supplies the default tier), so a hand-authored one is normalized away
+    assert "picker" not in quick["stage"]
 
 
 def test_classifier_decision_block_survives_and_renames_targets():

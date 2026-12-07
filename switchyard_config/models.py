@@ -156,6 +156,10 @@ class Route:
     strong_target: str = ""
     base_threshold: str = "0.5"
     threshold_step: str = "0.0"  # capability: added per boundary step
+    # capability: threshold steps applied for an unmatched verdict (no
+    # capability rule applies). Blank emits nothing (server default 1,
+    # same as uncertain); 2 treats it like unsupported.
+    unmatched_steps: str = ""
     classify_trigger: str = "every_request"  # every_request|user_turn|new_session
     message_hash_fallback: str = "false"  # bool; requires new_session
     prompt: str = ""  # route-level override of the packaged judge prompt
@@ -179,6 +183,14 @@ class Route:
     efficient_target: str = ""
     picker: str = "efficient_first"
     confidence_threshold: str = "0.5"
+    # Threshold used when the picker (or, for composite, the judge's
+    # capable-first verdict) runs the capable tier. Server defaults: 0.0
+    # standalone stage_router, 0.0 in the composite stage table.
+    capable_first_threshold: str = ""
+    # Requests kept on a tier after switching into it, even against contrary
+    # signals. 0 disables the hold; -1 pins the tier for the session.
+    capable_hold_turns: str = ""   # server default 2
+    efficient_hold_turns: str = ""  # server default 0 (composite capable-first: -1)
     # recent_turn_window is shared; stage default (3) applied at emit time
     capable_system_prompt: str = ""
     efficient_system_prompt: str = ""
