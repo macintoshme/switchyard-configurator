@@ -212,6 +212,17 @@ class Route:
     reviewer_system_prompt: str = ""  # overrides APPROVE/REDO contract
     redo_feedback_prefix: str = ""  # overrides prefix before a REDO plan
 
+    # --- Decision judge (v0.4.0) ---
+    # When the classifier's judge is a decision target ([decision_targets],
+    # not an LLM), this table tunes the choice question. It is emitted for
+    # llm_classifier capability routes at the route level, and inside the
+    # classifier block for stage_router / composite. Presence of any field
+    # emits the table; the server defaults cutoff to 0.6 and
+    # apply_cutoff_to to "capable_first".
+    decision_cutoff: str = ""
+    decision_apply_cutoff_to: str = ""
+    decision_instructions: str = ""
+
     # --- Round-trip extras (preserve unknown config on save) ---
     # Keys of the route table the configurator does not model, captured at
     # load time and re-emitted verbatim at save time. ``extra`` holds
@@ -227,6 +238,7 @@ class Route:
     handoff_extra: dict = field(default_factory=dict)
     policy_extra: dict = field(default_factory=dict)
     stage_extra: dict = field(default_factory=dict)
+    decision_extra: dict = field(default_factory=dict)
 
     def toml_type(self) -> str:
         """Return the TOML route type for this route."""
@@ -305,6 +317,49 @@ class Provider:
     extra: dict = field(default_factory=dict)
 
 
+# Decision model protocols accepted by the v0.4.0 server ([decision_clients]
+# "format" key). See upstream docs/protocols/decisions.md.
+DECISION_FORMATS: list[str] = ["system_one", "openai_decisions"]
+
+# Server defaults for the fields the UI may leave blank; the server requires
+# both keys on every decision client (no serde default), so emit them.
+DECISION_DEFAULT_TIMEOUT_MS = 10000
+
+
+@dataclass
+class DecisionClient:
+    """A decision-model endpoint ([decision_clients.*], v0.4.0).
+
+    Decision models answer structured choice questions instead of acting as
+    LLM judges; see :class:`DecisionTarget`.
+    """
+
+    name: str = ""  # TOML table key, e.g., "jev"
+    format: str = "system_one"  # one of DECISION_FORMATS
+    endpoint: str = ""  # full URL, e.g., "https://openrouter.ai/api/alpha/decisions"
+    api_key_env: str = ""  # env var name, e.g., "OPENROUTER_API_KEY"
+    api_key: str = ""  # actual key value (.env / token Secret; never routes.toml)
+    timeout_ms: str = ""  # request deadline; blank emits DECISION_DEFAULT_TIMEOUT_MS
+    # Unmodeled [decision_clients.*] keys captured at load, re-emitted under
+    # the modeled ones (the server rejects unknown keys today; harmless).
+    extra: dict = field(default_factory=dict)
+
+
+@dataclass
+class DecisionTarget:
+    """A named decision model ([decision_targets.*, v0.4.0).
+
+    Routes point their classifier judge at these by name (the table key)
+    instead of at an LLM target; the name is stable across saves, unlike
+    the regenerated target_N numbering.
+    """
+
+    name: str = ""  # TOML table key, e.g., "judge"
+    id: str = ""  # decision id at the client, e.g., "typesafe/jev-1.13"
+    decision_client: str = ""  # DecisionClient name
+    extra: dict = field(default_factory=dict)
+
+
 # Route fields that carry round-trip extras (see Route). Used by the UI
 # layer to carry them across route edits without a front-end round-trip.
 ROUTE_EXTRA_FIELDS: tuple[str, ...] = (
@@ -314,6 +369,7 @@ ROUTE_EXTRA_FIELDS: tuple[str, ...] = (
     "handoff_extra",
     "policy_extra",
     "stage_extra",
+    "decision_extra",
     "raw_type",
     "raw_mode",
 )
@@ -332,9 +388,19 @@ class ConfigState:
     # llm_client and extra_body), keyed like model_extras by model ref and
     # re-emitted verbatim on save.
     target_extras: dict[str, dict] = field(default_factory=dict)
-    # Unknown top-level content (e.g. [decision_clients], [decision_targets],
-    # fallback_client) captured at load time and re-emitted verbatim.
+    # Unknown top-level content (e.g. fallback_client and future tables)
+    # captured at load time and re-emitted verbatim. decision_clients /
+    # decision_targets are modeled below and never land here.
     top_extras: dict[str, object] = field(default_factory=dict)
+    # v0.4.0 decision models: endpoints ([decision_clients]) and named
+    # decision ids ([decision_targets]) usable as classifier judges.
+    decision_clients: list[DecisionClient] = field(default_factory=list)
+    decision_targets: list[DecisionTarget] = field(default_factory=list)
+
+    @property
+    def decision_target_names(self) -> set[str]:
+        """Table keys of the configured decision targets."""
+        return {t.name for t in self.decision_targets if t.name}
 
     @property
     def selected_models(self) -> list[str]:

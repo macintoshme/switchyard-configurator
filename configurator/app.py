@@ -62,6 +62,14 @@ class RoutePayload(BaseModel):
     route: dict
 
 
+class DecisionClientPayload(BaseModel):
+    client: dict
+
+
+class DecisionTargetPayload(BaseModel):
+    target: dict
+
+
 class ModelExtrasPayload(BaseModel):
     model: str
     extra_body: dict
@@ -134,6 +142,40 @@ def delete_provider(index: int) -> dict:
 @app.post("/api/providers/probe")
 def probe(payload: ProbeRequest) -> dict:
     return manager.probe(payload.endpoint, payload.api_key)
+
+
+# ---------------------------------------------------------------------------
+# Decision clients / targets (v0.4.0 decision-model judges)
+# ---------------------------------------------------------------------------
+
+@app.post("/api/decision-clients")
+def add_decision_client(payload: DecisionClientPayload) -> dict:
+    return manager.upsert_decision_client(-1, payload.client)
+
+
+@app.put("/api/decision-clients/{index}")
+def update_decision_client(index: int, payload: DecisionClientPayload) -> dict:
+    return manager.upsert_decision_client(index, payload.client)
+
+
+@app.delete("/api/decision-clients/{index}")
+def delete_decision_client(index: int) -> dict:
+    return manager.delete_decision_client(index)
+
+
+@app.post("/api/decision-targets")
+def add_decision_target(payload: DecisionTargetPayload) -> dict:
+    return manager.upsert_decision_target(-1, payload.target)
+
+
+@app.put("/api/decision-targets/{index}")
+def update_decision_target(index: int, payload: DecisionTargetPayload) -> dict:
+    return manager.upsert_decision_target(index, payload.target)
+
+
+@app.delete("/api/decision-targets/{index}")
+def delete_decision_target(index: int) -> dict:
+    return manager.delete_decision_target(index)
 
 
 # ---------------------------------------------------------------------------

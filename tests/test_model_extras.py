@@ -30,7 +30,7 @@ def test_extra_body_roundtrip():
                                  "label": "x", "nested": {"a": [1, 2]}})
     text = generate_toml(s)
     assert "extra_body" in text
-    routes, providers, extras, _, _, err = parse_routes_text(text)
+    routes, providers, extras, _, _, _, _, err = parse_routes_text(text)
     assert err is None
     assert extras["Qwen3.8-27B-FP8"] == {
         "supports_images": True, "top_k": 40, "label": "x",
@@ -45,7 +45,7 @@ def test_extra_body_omitted_when_empty():
     s = _state_with_model()
     text = generate_toml(s)
     assert "extra_body" not in text
-    routes, providers, extras, _, _, err = parse_routes_text(text)
+    routes, providers, extras, _, _, _, _, err = parse_routes_text(text)
     assert extras == {}
 
 
@@ -69,7 +69,7 @@ id = "Qwen3.8-27B-FP8"
 type = "passthrough"
 target = "target_0"
 """
-    routes, providers, extras, _, _, err = parse_routes_text(text)
+    routes, providers, extras, _, _, _, _, err = parse_routes_text(text)
     assert err is None
     assert extras == {"Qwen3.8-27B-FP8": {"supports_images": True}}
     assert providers[0].selected_models == ["Qwen3.8-27B-FP8"]

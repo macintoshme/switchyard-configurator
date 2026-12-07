@@ -15,7 +15,18 @@ from .constants import (
     SELF_PROVIDER_NAME,
     SWITCHYARD_DEFAULT_PORT,
 )
-from .models import REF_SEP, ROUTE_TYPE_KEYS, ConfigState, Provider, Route, parse_ref, qualify_ref
+from .models import (
+    DECISION_DEFAULT_TIMEOUT_MS,
+    REF_SEP,
+    ROUTE_TYPE_KEYS,
+    ConfigState,
+    DecisionClient,
+    DecisionTarget,
+    Provider,
+    Route,
+    parse_ref,
+    qualify_ref,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +199,10 @@ def validate_weights(
 # re-emitted verbatim on save, so hand-authored content — e.g. v0.4.0
 # [decision_clients]/[decision_targets] tables or composite profile
 # sub-tables — survives edits made through the UI.
-_KNOWN_TOP_KEYS = frozenset({"schema_version", "llm_clients", "targets", "routes"})
+_KNOWN_TOP_KEYS = frozenset({
+    "schema_version", "llm_clients", "targets", "routes",
+    "decision_clients", "decision_targets",
+})
 _KNOWN_CLIENT_KEYS = frozenset({"base_url", "api_key_env", "max_retries"})
 _KNOWN_TARGET_KEYS = frozenset({"id", "llm_client", "extra_body"})
 _KNOWN_ROUTE_KEYS = frozenset({
@@ -203,7 +217,7 @@ _KNOWN_ROUTE_KEYS = frozenset({
     "max_reviews", "gate_stall_turns", "gate_trigger", "gate_trigger_pattern",
     "gate_min_tool_results", "advisor_max_tokens", "advisor_temperature",
     "transcript_max_chars", "fail_open", "reviewer_system_prompt",
-    "redo_feedback_prefix", "stage",
+    "redo_feedback_prefix", "stage", "decision",
 })
 # Keys read inside the modeled sub-tables (classifier / stage_router judge
 # block, escalation table, handoff_notes table, policy table, composite
@@ -211,7 +225,7 @@ _KNOWN_ROUTE_KEYS = frozenset({
 _CLASSIFIER_KEYS = frozenset({
     "target", "base_threshold", "threshold_step", "recent_turn_window",
     "prompt", "response_format_type", "classify_trigger",
-    "message_hash_fallback",
+    "message_hash_fallback", "decision",
 })
 _ESCALATION_KEYS = frozenset({"confirmations", "recent_turn_window", "window_message_chars"})
 _HANDOFF_KEYS = frozenset({
@@ -222,6 +236,15 @@ _STAGE_KEYS = frozenset({
     "capable_target", "efficient_target", "picker", "confidence_threshold",
     "recent_turn_window", "capable_system_prompt", "efficient_system_prompt",
     "handoff_notes", "classifier",
+})
+# v0.4.0 decision-model tables. The decision sub-table's choices list is
+# not modeled by the UI and rides in Route.decision_extra.
+_KNOWN_DECISION_CLIENT_KEYS = frozenset({
+    "format", "endpoint", "api_key_env", "timeout_ms",
+})
+_KNOWN_DECISION_TARGET_KEYS = frozenset({"id", "decision_client"})
+_DECISION_KEYS = frozenset({
+    "cutoff", "instructions", "apply_cutoff_to",
 })
 
 
@@ -257,6 +280,10 @@ def _route_extras(rcfg: dict, internal_type: str) -> dict:
         "policy": isinstance(rcfg.get("policy"), dict),
         "targets": isinstance(rcfg.get("targets"), list),
         "stage": internal_type == "composite" and isinstance(rcfg.get("stage"), dict),
+        # the serializer only emits a route-level decision table for
+        # capability routes; elsewhere it must ride in route.extra
+        "decision": internal_type == "llm_classifier_capability"
+        and isinstance(rcfg.get("decision"), dict),
         # composite never reads a route-level handoff_notes table
         "handoff_notes": internal_type != "composite"
         and isinstance(rcfg.get("handoff_notes"), dict),
@@ -307,7 +334,8 @@ def _extra_target_refs(route) -> list[str]:
         return value
 
     for field in ("extra", "classifier_extra", "escalation_extra",
-                  "handoff_extra", "policy_extra", "stage_extra"):
+                  "handoff_extra", "policy_extra", "stage_extra",
+                  "decision_extra"):
         payload = getattr(route, field, None)
         if payload:
             _map_target_ref_values(payload, collect)
@@ -316,26 +344,45 @@ def _extra_target_refs(route) -> list[str]:
 
 def load_existing_routes(
     path: Path,
-) -> tuple[list[Route], list[Provider], dict[str, dict], dict[str, dict], dict[str, object], str | None]:
+) -> tuple[
+    list[Route],
+    list[Provider],
+    dict[str, dict],
+    dict[str, dict],
+    dict[str, object],
+    list,
+    list,
+    str | None,
+]:
     """Parse an existing routes.toml file into routes + providers + extras.
 
     Returns ``(routes, providers, model_extras, target_extras, top_extras,
-    error)``. On a TOML parse error, returns empty collections plus the
-    error message so the caller can surface the problem instead of silently
-    treating a corrupt file as empty. A missing file is not an error.
+    decision_clients, decision_targets, error)``. On a TOML parse error,
+    returns empty collections plus the error message so the caller can
+    surface the problem instead of silently treating a corrupt file as
+    empty. A missing file is not an error.
     """
     if not path.exists():
-        return [], [], {}, {}, {}, None
+        return [], [], {}, {}, {}, [], [], None
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as e:
-        return [], [], {}, {}, {}, f"{path.name}: {e}"
+        return [], [], {}, {}, {}, [], [], f"{path.name}: {e}"
     return parse_routes_text(text, source=path.name)
 
 
 def parse_routes_text(
     text: str, source: str = "routes.toml"
-) -> tuple[list[Route], list[Provider], dict[str, dict], dict[str, dict], dict[str, object], str | None]:
+) -> tuple[
+    list[Route],
+    list[Provider],
+    dict[str, dict],
+    dict[str, dict],
+    dict[str, object],
+    list[DecisionClient],
+    list[DecisionTarget],
+    str | None,
+]:
     """Parse routes.toml content into routes + providers + extras.
 
     Text-based twin of :func:`load_existing_routes` for sources that are not
@@ -343,7 +390,8 @@ def parse_routes_text(
     becomes a Provider. Models are pulled from targets and assigned to the
     provider referenced by each target's ``llm_client`` field, so the user
     can edit routes without re-fetching. Each target's ``extra_body`` (if
-    any) is collected into a ``model id -> dict`` map.
+    any) is collected into a ``model id -> dict`` map. ``[decision_clients]``
+    and ``[decision_targets]`` (v0.4.0) become decision clients/targets.
 
     Content the configurator does not model is captured for round-tripping:
     unknown client keys on ``Provider.extra``, unknown target keys in
@@ -357,12 +405,15 @@ def parse_routes_text(
     model_extras: dict[str, dict] = {}
     target_extras: dict[str, dict] = {}
     top_extras: dict[str, object] = {}
+    decision_clients: list[DecisionClient] = []
+    decision_targets: list[DecisionTarget] = []
     provider_by_name: dict[str, Provider] = {}
 
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        return routes, providers, model_extras, target_extras, top_extras, f"{source}: {e}"
+        return (routes, providers, model_extras, target_extras, top_extras,
+                decision_clients, decision_targets, f"{source}: {e}")
 
     # Anything the loader does not consume at the top level (decision
     # clients/targets, fallback_client, future tables ...) is preserved
@@ -381,6 +432,41 @@ def parse_routes_text(
         )
         providers.append(provider)
         provider_by_name[client_name] = provider
+
+    # Decision models (v0.4.0): [decision_clients.*] endpoints and
+    # [decision_targets.*] named decisions. Routes name targets by table
+    # key, so these are parsed before the routes pass.
+    dclients_raw = data.get("decision_clients", {})
+    if isinstance(dclients_raw, dict):
+        for cname, ccfg in dclients_raw.items():
+            if not isinstance(ccfg, dict):
+                continue
+            decision_clients.append(DecisionClient(
+                name=cname,
+                format=str(ccfg.get("format", "system_one")),
+                endpoint=str(ccfg.get("endpoint", "")),
+                api_key_env=str(ccfg.get("api_key_env", "")),
+                timeout_ms=str(ccfg.get("timeout_ms", "")),
+                extra={
+                    k: v for k, v in ccfg.items()
+                    if k not in _KNOWN_DECISION_CLIENT_KEYS
+                },
+            ))
+    dtargets_raw = data.get("decision_targets", {})
+    if isinstance(dtargets_raw, dict):
+        for tname, tcfg in dtargets_raw.items():
+            if not isinstance(tcfg, dict):
+                continue
+            decision_targets.append(DecisionTarget(
+                name=tname,
+                id=str(tcfg.get("id", "")),
+                decision_client=str(tcfg.get("decision_client", "")),
+                extra={
+                    k: v for k, v in tcfg.items()
+                    if k not in _KNOWN_DECISION_TARGET_KEYS
+                },
+            ))
+    decision_names = {t.name for t in decision_targets if t.name}
 
     # Targets — collect model IDs and assign to the provider each target uses.
     # A target's reference is the bare model id when only one client serves
@@ -604,6 +690,23 @@ def parse_routes_text(
             if "message_hash_fallback" in cb:
                 route.message_hash_fallback = str(cb["message_hash_fallback"]).lower()
 
+        # Decision judge (v0.4.0). llm_classifier capability carries the
+        # table at the route level; stage_router / composite inside the
+        # classifier block. Same shape either way.
+        decision_src: object = rcfg.get("decision")
+        if not isinstance(decision_src, dict) and isinstance(cb, dict):
+            decision_src = cb.get("decision")
+        if isinstance(decision_src, dict):
+            if "cutoff" in decision_src:
+                route.decision_cutoff = str(decision_src["cutoff"])
+            if "apply_cutoff_to" in decision_src:
+                route.decision_apply_cutoff_to = str(decision_src["apply_cutoff_to"])
+            if "instructions" in decision_src:
+                route.decision_instructions = str(decision_src["instructions"])
+            route.decision_extra = {
+                k: v for k, v in decision_src.items() if k not in _DECISION_KEYS
+            }
+
         # advisor
         if "executor_target" in rcfg:
             route.executor_target = _resolve("executor_target")
@@ -625,8 +728,10 @@ def parse_routes_text(
             route.redo_feedback_prefix = str(rcfg["redo_feedback_prefix"])
 
         # Also ensure classifier/stage/advisor model refs are in a provider list
+        # (a judge named by a decision target is not a model).
         for m in route.model_refs():
-            _ensure_model_in_providers(m, providers)
+            if m not in decision_names:
+                _ensure_model_in_providers(m, providers)
 
         # Round-trip extras: everything the loader above did not consume.
         # Target-name references inside these payloads are resolved to model
@@ -656,7 +761,8 @@ def parse_routes_text(
             }
         resolve_target = lambda name: target_to_model.get(name, name)  # noqa: E731
         for attr in ("extra", "classifier_extra", "escalation_extra",
-                     "handoff_extra", "policy_extra", "stage_extra"):
+                     "handoff_extra", "policy_extra", "stage_extra",
+                     "decision_extra"):
             payload = getattr(route, attr)
             if payload:
                 setattr(route, attr, _map_target_ref_values(payload, resolve_target))
@@ -665,7 +771,8 @@ def parse_routes_text(
 
         routes.append(route)
 
-    return routes, providers, model_extras, target_extras, top_extras, None
+    return (routes, providers, model_extras, target_extras, top_extras,
+            decision_clients, decision_targets, None)
 
 
 def _ensure_model_in_providers(model_ref: str, providers: list[Provider]) -> None:
@@ -773,6 +880,32 @@ def _stage_classifier_block(route: Route, tn) -> dict | None:
     return block
 
 
+def _decision_block(route: Route) -> dict | None:
+    """Build the ``decision`` table for a decision-model judge, or None.
+
+    Emitted at the route level for llm_classifier (capability) routes and
+    inside the classifier block for stage_router / composite. Any modeled
+    field set — or any preserved extras key (e.g. ``choices``) — emits the
+    table; unset fields keep the server defaults (cutoff 0.6,
+    apply_cutoff_to "capable_first").
+    """
+    has_value = (
+        route.decision_cutoff.strip()
+        or route.decision_apply_cutoff_to.strip()
+        or route.decision_instructions.strip()
+    )
+    if not has_value and not route.decision_extra:
+        return None
+    block: dict[str, object] = dict(route.decision_extra)
+    if route.decision_cutoff.strip():
+        block["cutoff"] = float(route.decision_cutoff)
+    if route.decision_apply_cutoff_to.strip():
+        block["apply_cutoff_to"] = route.decision_apply_cutoff_to
+    if route.decision_instructions.strip():
+        block["instructions"] = route.decision_instructions
+    return block
+
+
 def _handoff_notes_block(route: Route) -> dict | None:
     """Build the ``[routes.X.handoff_notes]`` sub-table, or None to omit."""
     has_note = (
@@ -862,6 +995,34 @@ def generate_toml(s: ConfigState) -> str:
     if clients:
         doc["llm_clients"] = clients
 
+    # ---- decision_clients / decision_targets (v0.4.0) ----
+    dclients: dict[str, dict] = {}
+    for dc in s.decision_clients:
+        if not dc.name:
+            continue
+        entry: dict[str, object] = dict(dc.extra)
+        entry["format"] = dc.format or "system_one"
+        entry["endpoint"] = dc.endpoint
+        entry["api_key_env"] = dc.api_key_env
+        tms = str(dc.timeout_ms).strip()
+        try:
+            entry["timeout_ms"] = int(tms) if tms else DECISION_DEFAULT_TIMEOUT_MS
+        except ValueError:
+            entry["timeout_ms"] = DECISION_DEFAULT_TIMEOUT_MS
+        dclients[dc.name] = entry
+    if dclients:
+        doc["decision_clients"] = dclients
+    dtargets: dict[str, dict] = {}
+    for dt in s.decision_targets:
+        if not dt.name:
+            continue
+        entry = dict(dt.extra)
+        entry["id"] = dt.id
+        entry["decision_client"] = dt.decision_client
+        dtargets[dt.name] = entry
+    if dtargets:
+        doc["decision_targets"] = dtargets
+
     model_to_provider = s.model_to_provider()
     default_provider = s.providers[0].name if s.providers else ""
     # Canonical reference for every (provider, model) the state selects, so a
@@ -898,9 +1059,13 @@ def generate_toml(s: ConfigState) -> str:
     # extra_body is silently lost.
     target_map: dict[tuple[str, str], str] = {}  # (model_id, client) -> target_name
     target_order: list[str] = []  # first-seen ref per target (for extras lookup)
+    # Classifier judges named by a decision target (v0.4.0) are referenced by
+    # the stable [decision_targets] table key, never by a regenerated
+    # target_N name, so they bypass target assignment entirely.
+    decision_names = {t.name for t in s.decision_targets if t.name}
 
     def assign_target(model_ref: str) -> None:
-        if not model_ref:
+        if not model_ref or model_ref in decision_names:
             return
         key = resolve_ref(model_ref)
         if key not in target_map:
@@ -964,6 +1129,8 @@ def generate_toml(s: ConfigState) -> str:
     def tn(model_ref: str) -> str:
         if not model_ref:
             return ""
+        if model_ref in decision_names:
+            return model_ref
         return target_map.get(resolve_ref(model_ref), "")
 
 # ---- Pass 2: build route tables ----
@@ -1022,6 +1189,9 @@ def generate_toml(s: ConfigState) -> str:
                     r["response_format_type"] = route.response_format_type
                 if route.max_output_tokens.strip():
                     r["max_output_tokens"] = int(route.max_output_tokens)
+                db = _decision_block(route)
+                if db is not None:
+                    r["decision"] = db
 
             elif route.type == "llm_classifier_escalation":
                 if route.classifier_target:
@@ -1081,6 +1251,9 @@ def generate_toml(s: ConfigState) -> str:
                     r["handoff_notes"] = hb
                 cb = _stage_classifier_block(route, tn)
                 if cb is not None:
+                    db = _decision_block(route)
+                    if db is not None:
+                        cb["decision"] = db
                     r["classifier"] = cb
 
             elif route.type == "advisor":
@@ -1149,6 +1322,9 @@ def generate_toml(s: ConfigState) -> str:
                         cb["classify_trigger"] = route.classify_trigger
                     if _parse_bool(route.message_hash_fallback, False):
                         cb["message_hash_fallback"] = True
+                    db = _decision_block(route)
+                    if db is not None:
+                        cb["decision"] = db
                     r["classifier"] = cb
         # context_window is a common route key in the server schema (every
         # route type may advertise it), so it is emitted here rather than in
@@ -1174,10 +1350,16 @@ def generate_toml(s: ConfigState) -> str:
     return header + tomli_w.dumps(doc)
 
 
-def update_env_file(providers: list[Provider]) -> str:
-    """Read existing .env, update all provider API keys, return new content."""
+def update_env_file(
+    providers: list[Provider], decision_clients: list | None = None
+) -> str:
+    """Read existing .env, update all API keys, return new content.
+
+    Decision-model clients (v0.4.0) share the same env plumbing as
+    providers; pass them to have their keys written too.
+    """
     keys_to_set: dict[str, str] = {}
-    for p in providers:
+    for p in list(providers) + list(decision_clients or []):
         if p.api_key_env and p.api_key:
             keys_to_set[p.api_key_env] = p.api_key
 

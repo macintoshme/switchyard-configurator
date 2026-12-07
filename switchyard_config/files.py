@@ -52,7 +52,7 @@ def write_draft(state: ConfigState) -> bool:
     try:
         ROUTES_DRAFT.parent.mkdir(parents=True, exist_ok=True)
         ROUTES_DRAFT.write_text(generate_toml(state))
-        ENV_DRAFT.write_text(update_env_file(state.providers))
+        ENV_DRAFT.write_text(update_env_file(state.providers, state.decision_clients))
         save_provider_meta(state.providers, PROVIDER_META_DRAFT)
         return True
     except OSError:

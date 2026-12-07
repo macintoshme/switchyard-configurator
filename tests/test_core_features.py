@@ -29,7 +29,7 @@ def test_parse_routes_text_roundtrip():
     route = Route(name='r1', id='model1', type='passthrough', target='model1')
     state = ConfigState(providers=[prov], routes=[route])
     toml_str = generate_toml(state)
-    routes, providers, extras, _, _, err = parse_routes_text(toml_str)
+    routes, providers, extras, _, _, _, _, err = parse_routes_text(toml_str)
     assert err is None
     assert [r.id for r in routes] == ['model1']
     assert [p.name for p in providers] == ['openai']
@@ -37,14 +37,14 @@ def test_parse_routes_text_roundtrip():
     assert extras == {}
 
 def test_parse_routes_text_invalid_toml():
-    routes, providers, extras, _, _, err = parse_routes_text('this is [ not valid toml')
+    routes, providers, extras, _, _, _, _, err = parse_routes_text('this is [ not valid toml')
     assert err is not None
     assert routes == []
     assert providers == []
     assert extras == {}
 
 def test_parse_routes_text_empty():
-    routes, providers, extras, _, _, err = parse_routes_text('')
+    routes, providers, extras, _, _, _, _, err = parse_routes_text('')
     assert err is None
     assert routes == []
     assert providers == []

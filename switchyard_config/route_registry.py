@@ -21,6 +21,7 @@ from .routes import (
     validate_float_field,
     validate_int_field,
     validate_toml_string_value,
+    _decision_block,
     _handoff_notes_block,
     _stage_classifier_block,
     _parse_bool,
@@ -184,6 +185,9 @@ class LlmClassifierCapabilityHandler(RouteHandler):
             r["response_format_type"] = route.response_format_type
         if route.max_output_tokens.strip():
             r["max_output_tokens"] = int(route.max_output_tokens)
+        db = _decision_block(route)
+        if db is not None:
+            r["decision"] = db
         return r
 
     def ui_schema(self) -> dict:
@@ -357,6 +361,9 @@ class StageRouterHandler(RouteHandler):
         if route.stage_classifier_enabled.strip() and route.stage_classifier_enabled.lower() == "true":
             cb = _stage_classifier_block(route, tn)
             if cb is not None:
+                db = _decision_block(route)
+                if db is not None:
+                    cb["decision"] = db
                 r["classifier"] = cb
         return r
 
@@ -512,6 +519,9 @@ class CompositeHandler(RouteHandler):
                 cb["classify_trigger"] = route.classify_trigger
             if _parse_bool(route.message_hash_fallback, False):
                 cb["message_hash_fallback"] = True
+            db = _decision_block(route)
+            if db is not None:
+                cb["decision"] = db
             r["classifier"] = cb
         return r
 

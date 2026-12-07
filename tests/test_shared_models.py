@@ -70,7 +70,7 @@ def test_roundtrip_keeps_both_providers():
                            qualify_ref("staging", "GLM-5.2")])
     s = ConfigState(providers=[pa, pb], routes=[route])
     text = generate_toml(s)
-    routes, providers, extras, _, _, err = parse_routes_text(text)
+    routes, providers, extras, _, _, _, _, err = parse_routes_text(text)
     assert err is None
     out = {r.name: r for r in routes}["lb"]
     assert out.targets == [qualify_ref("prod", "GLM-5.2"),

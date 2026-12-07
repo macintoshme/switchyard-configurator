@@ -277,6 +277,8 @@ function renderProviders() {
     <button class="btn primary" id="add-provider">Add Provider</button>
     <button class="btn" id="refresh-all">Refresh Models (all)</button>
   </div>`;
+
+  html += decisionModelsHtml();
   const el = document.getElementById("pane-providers");
   el.innerHTML = html;
 
@@ -307,6 +309,171 @@ function renderProviders() {
       const r = await api(`/api/providers/${si}`, { method: "DELETE" });
       if (!r.ok) { toast("Delete failed", r.error, "err"); return; }
       applyState(r); renderProviders();
+    });
+  wireDecisionModelsPane(el);
+}
+
+// ---------------------------------------------------------------------------
+// Decision models (v0.4.0): [decision_clients] endpoints and
+// [decision_targets] named decisions usable as classifier judges.
+// ---------------------------------------------------------------------------
+
+function decisionModelsHtml() {
+  const st = S.state;
+  const dcs = st.decision_clients || [];
+  const dts = st.decision_targets || [];
+  let html = `<h2 class="section">Decision models</h2>
+    <p class="sub">Decision endpoints (<code>[decision_clients]</code>) and named decisions (<code>[decision_targets]</code>).
+    A decision model answers structured choice questions instead of acting as an LLM judge: capability, stage-router and
+    composite routes can pick a decision target as their classifier judge.</p>`;
+  if (!dcs.length) {
+    html += `<div class="empty">No decision clients yet.</div>`;
+  } else {
+    html += `<div class="table-wrapper"><table>
+      <tr><th>Client</th><th>Format</th><th>Endpoint</th><th>Env var</th><th style="text-align:right">Actions</th></tr>`;
+    dcs.forEach((c, i) => {
+      html += `<tr>
+        <td><b>${escapeHtml(c.name)}</b></td>
+        <td><span class="tag">${escapeHtml(c.format)}</span></td>
+        <td class="mono">${escapeHtml(c.endpoint)}</td>
+        <td class="mono">${escapeHtml(c.api_key_env)}</td>
+        <td style="text-align:right">
+          <button class="btn small" data-edit-dclient="${i}">Edit</button>
+          <button class="btn small danger" data-del-dclient="${i}">Delete</button>
+        </td>
+      </tr>`;
+    });
+    html += `</table></div>`;
+  }
+  if (dts.length) {
+    html += `<div class="table-wrapper" style="margin-top:10px"><table>
+      <tr><th>Judge name</th><th>Decision id</th><th>Client</th><th style="text-align:right">Actions</th></tr>`;
+    dts.forEach((t, i) => {
+      html += `<tr>
+        <td><b>${escapeHtml(t.name)}</b></td>
+        <td class="mono">${escapeHtml(t.id)}</td>
+        <td class="mono">${escapeHtml(t.decision_client)}</td>
+        <td style="text-align:right">
+          <button class="btn small" data-edit-dtarget="${i}">Edit</button>
+          <button class="btn small danger" data-del-dtarget="${i}">Delete</button>
+        </td>
+      </tr>`;
+    });
+    html += `</table></div>`;
+  }
+  html += `<div style="display:flex; gap:10px; margin-top:10px">
+    <button class="btn primary" id="add-dclient">Add Decision Client</button>
+    <button class="btn" id="add-dtarget" ${dcs.length ? "" : "disabled title=\"Add a decision client first\""}>Add Decision Target</button>
+  </div>`;
+  return html;
+}
+
+function wireDecisionModelsPane(el) {
+  el.querySelector("#add-dclient").onclick = () => openDecisionClientModal(null, -1);
+  el.querySelector("#add-dtarget").onclick = () => openDecisionTargetModal(null, -1);
+  el.querySelectorAll("[data-edit-dclient]").forEach((b) =>
+    b.onclick = () => {
+      const i = parseInt(b.dataset.editDclient, 10);
+      openDecisionClientModal((S.state.decision_clients || [])[i], i);
+    });
+  el.querySelectorAll("[data-del-dclient]").forEach((b) =>
+    b.onclick = async () => {
+      const i = parseInt(b.dataset.delDclient, 10);
+      if (!confirm("Delete this decision client?")) return;
+      const r = await api(`/api/decision-clients/${i}`, { method: "DELETE" });
+      if (!r.ok) { toast("Delete failed", r.error, "err"); return; }
+      applyState(r); renderProviders();
+    });
+  el.querySelectorAll("[data-edit-dtarget]").forEach((b) =>
+    b.onclick = () => {
+      const i = parseInt(b.dataset.editDtarget, 10);
+      openDecisionTargetModal((S.state.decision_targets || [])[i], i);
+    });
+  el.querySelectorAll("[data-del-dtarget]").forEach((b) =>
+    b.onclick = async () => {
+      const i = parseInt(b.dataset.delDtarget, 10);
+      if (!confirm("Delete this decision target?")) return;
+      const r = await api(`/api/decision-targets/${i}`, { method: "DELETE" });
+      if (!r.ok) { toast("Delete failed", r.error, "err"); return; }
+      applyState(r); renderProviders();
+    });
+}
+
+let DCLI = { editingIdx: -1 };
+let DTGT = { editingIdx: -1 };
+
+function openDecisionClientModal(dc, index) {
+  DCLI.editingIdx = index;
+  document.getElementById("dclient-modal-title").textContent =
+    index >= 0 ? "Edit Decision Client" : "Add Decision Client";
+  document.getElementById("dc-name").value = dc ? dc.name : "";
+  document.getElementById("dc-format").value = dc ? dc.format : "system_one";
+  document.getElementById("dc-endpoint").value = dc ? dc.endpoint : "";
+  document.getElementById("dc-envvar").value = dc ? dc.api_key_env : "";
+  document.getElementById("dc-timeout").value = dc ? dc.timeout_ms : "";
+  document.getElementById("dc-apikey").value = "";
+  showModal("dclient-modal");
+}
+
+function openDecisionTargetModal(dt, index) {
+  DTGT.editingIdx = index;
+  document.getElementById("dtarget-modal-title").textContent =
+    index >= 0 ? "Edit Decision Target" : "Add Decision Target";
+  document.getElementById("dt-name").value = dt ? dt.name : "";
+  document.getElementById("dt-id").value = dt ? dt.id : "";
+  const sel = document.getElementById("dt-client");
+  sel.innerHTML = (S.state.decision_clients || [])
+    .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`)
+    .join("");
+  if (dt && dt.decision_client) sel.value = dt.decision_client;
+  showModal("dtarget-modal");
+}
+
+function wireDecisionModals() {
+  document.getElementById("dc-key-toggle").onclick = () => {
+    const inp = document.getElementById("dc-apikey");
+    const showing = inp.type === "password";
+    inp.type = showing ? "text" : "password";
+    const btn = document.getElementById("dc-key-toggle");
+    btn.textContent = showing ? "hide" : "show";
+    btn.setAttribute("aria-label", showing ? "Hide API key" : "Show API key");
+  };
+  document.getElementById("dc-save").onclick = () =>
+    busyButton(document.getElementById("dc-save"), "Saving...", async () => {
+      const client = {
+        name: document.getElementById("dc-name").value.trim(),
+        format: document.getElementById("dc-format").value,
+        endpoint: document.getElementById("dc-endpoint").value.trim(),
+        api_key_env: document.getElementById("dc-envvar").value.trim(),
+        api_key: document.getElementById("dc-apikey").value.trim(),
+        timeout_ms: document.getElementById("dc-timeout").value.trim(),
+      };
+      const body = { client };
+      const r = DCLI.editingIdx >= 0
+        ? await api(`/api/decision-clients/${DCLI.editingIdx}`, { method: "PUT", body })
+        : await api("/api/decision-clients", { body });
+      if (!r.ok) { toast("Validation", r.error, "err"); return; }
+      applyState(r);
+      closeModal("dclient-modal");
+      renderProviders();
+      toast(r.notification || "Decision client saved", "", "ok");
+    });
+  document.getElementById("dt-save").onclick = () =>
+    busyButton(document.getElementById("dt-save"), "Saving...", async () => {
+      const target = {
+        name: document.getElementById("dt-name").value.trim(),
+        id: document.getElementById("dt-id").value.trim(),
+        decision_client: document.getElementById("dt-client").value,
+      };
+      const body = { target };
+      const r = DTGT.editingIdx >= 0
+        ? await api(`/api/decision-targets/${DTGT.editingIdx}`, { method: "PUT", body })
+        : await api("/api/decision-targets", { body });
+      if (!r.ok) { toast("Validation", r.error, "err"); return; }
+      applyState(r);
+      closeModal("dtarget-modal");
+      renderProviders();
+      toast(r.notification || "Decision target saved", "", "ok");
     });
 }
 
@@ -547,6 +714,8 @@ function renderRoutes() {
         validRefs.add(t.ref);
         validRefs.add(t.model);
       }
+      // Classifier judges may name a decision target instead of a model.
+      for (const t of (st.decision_targets || [])) validRefs.add(t.name);
       const missing = [];
       for (const m of (refsFor(r))) if (!validRefs.has(m)) missing.push(m);
       html += `<tr>
@@ -1110,7 +1279,7 @@ function openRouteModal(route, index) {
   // random
   setRandomTargets((route ? route.targets : []), v("weights", ""));
   // llm_classifier_capability
-  setSelectVal("r-cap-classifier", v("classifier_target", ""));
+  setJudgeSelectVal("r-cap-classifier", v("classifier_target", ""));
   setSelectVal("r-cap-weak", v("weak_target", ""));
   setSelectVal("r-cap-strong", v("strong_target", ""));
   setVal("r-cap-threshold", v("base_threshold", "0.5"));
@@ -1121,6 +1290,9 @@ function openRouteModal(route, index) {
   setVal("r-cap-rft", v("response_format_type", "json_schema"));
   setVal("r-cap-max-tokens", v("max_output_tokens", "4096"));
   setVal("r-cap-prompt", v("prompt", ""));
+  setVal("r-cap-dec-cutoff", v("decision_cutoff", ""));
+  setVal("r-cap-dec-apply", v("decision_apply_cutoff_to", ""));
+  setVal("r-cap-dec-instructions", v("decision_instructions", ""));
   // llm_classifier_escalation
   setSelectVal("r-esc-judge", v("classifier_target", ""));
   setSelectVal("r-esc-weak", v("weak_target", ""));
@@ -1153,12 +1325,15 @@ function openRouteModal(route, index) {
   setVal("r-stage-handoff-deesc", v("handoff_deescalation_note", ""));
   setCheck("r-stage-handoff-only", v("handoff_only_on_wrong_signal_escalation", "true"));
   setCheck("r-stage-cls-enabled", v("stage_classifier_enabled", "false"));
-  setSelectVal("r-stage-cls-target", v("stage_classifier_target", ""));
+  setJudgeSelectVal("r-stage-cls-target", v("stage_classifier_target", ""));
   setVal("r-stage-cls-threshold", v("stage_classifier_base_threshold", "0.5"));
   setVal("r-stage-cls-step", v("stage_classifier_threshold_step", "0.1"));
   setVal("r-stage-cls-window", v("stage_classifier_recent_turn_window", "3"));
   setVal("r-stage-cls-rft", v("stage_classifier_response_format_type", "json_schema"));
   setVal("r-stage-cls-prompt", v("stage_classifier_prompt", ""));
+  setVal("r-stage-cls-dec-cutoff", v("decision_cutoff", ""));
+  setVal("r-stage-cls-dec-apply", v("decision_apply_cutoff_to", ""));
+  setVal("r-stage-cls-dec-instructions", v("decision_instructions", ""));
   // advisor
   setSelectVal("r-adv-executor", v("executor_target", ""));
   setSelectVal("r-adv-advisor", v("advisor_target", ""));
@@ -1174,11 +1349,14 @@ function openRouteModal(route, index) {
   setVal("r-adv-reviewer-prompt", v("reviewer_system_prompt", ""));
   setVal("r-adv-redo-prefix", v("redo_feedback_prefix", ""));
   // composite
-  setSelectVal("r-comp-judge", v("stage_classifier_target", ""));
+  setJudgeSelectVal("r-comp-judge", v("stage_classifier_target", ""));
   setSelectVal("r-comp-capable", v("capable_target", ""));
   setSelectVal("r-comp-efficient", v("efficient_target", ""));
   setVal("r-comp-confidence", v("confidence_threshold", "0.5"));
   setVal("r-comp-trigger", v("classify_trigger", "user_turn"));
+  setVal("r-comp-dec-cutoff", v("decision_cutoff", ""));
+  setVal("r-comp-dec-apply", v("decision_apply_cutoff_to", ""));
+  setVal("r-comp-dec-instructions", v("decision_instructions", ""));
   setVal("r-comp-cls-threshold", v("stage_classifier_base_threshold", "0.5"));
   setVal("r-comp-cls-step", v("stage_classifier_threshold_step", "0.1"));
   setVal("r-comp-window", v("recent_turn_window", ""));
@@ -1257,6 +1435,31 @@ function setSelectVal(id, current, required) {
     // Only option is a missing model - keep the select showing "(missing)".
     selectEl.value = current;
   }
+}
+
+// Classifier judges may also name a v0.4.0 decision target
+// ([decision_targets] table key). Those names are stable across saves (never
+// renumbered like target_N), so they bypass the model/target machinery and
+// ride in an extra option group on judge-only selects.
+function setJudgeSelectVal(id, current) {
+  const dts = (S.state && S.state.decision_targets) || [];
+  const isDecision = dts.some((t) => t.name === current);
+  // Pass "" when the current value is a decision name so modelOptions does
+  // not render it as a "(missing)" model.
+  setSelectVal(id, isDecision ? "" : current);
+  const wrap = document.getElementById(id);
+  const sel = wrap && wrap.querySelector("select");
+  if (!sel || !dts.length) return;
+  const group = document.createElement("optgroup");
+  group.label = "Decision judges";
+  for (const t of dts) {
+    const o = document.createElement("option");
+    o.value = t.name;
+    o.textContent = `${t.name} (${t.id})`;
+    group.appendChild(o);
+  }
+  sel.appendChild(group);
+  if (isDecision) sel.value = current;
 }
 
 function setChecklist(id, selected) {
@@ -1426,6 +1629,9 @@ function routePayload() {
       p.response_format_type = getVal("r-cap-rft");
       p.max_output_tokens = getVal("r-cap-max-tokens");
       p.prompt = getVal("r-cap-prompt");
+      p.decision_cutoff = getVal("r-cap-dec-cutoff");
+      p.decision_apply_cutoff_to = getVal("r-cap-dec-apply");
+      p.decision_instructions = getVal("r-cap-dec-instructions");
       break;
     case "llm_classifier_escalation":
       p.classifier_target = selVal("r-esc-judge");
@@ -1468,6 +1674,9 @@ function routePayload() {
       p.stage_classifier_recent_turn_window = getVal("r-stage-cls-window");
       p.stage_classifier_response_format_type = getVal("r-stage-cls-rft");
       p.stage_classifier_prompt = getVal("r-stage-cls-prompt");
+      p.decision_cutoff = getVal("r-stage-cls-dec-cutoff");
+      p.decision_apply_cutoff_to = getVal("r-stage-cls-dec-apply");
+      p.decision_instructions = getVal("r-stage-cls-dec-instructions");
       break;
     case "advisor":
       p.executor_target = selVal("r-adv-executor");
@@ -1499,6 +1708,9 @@ function routePayload() {
       p.handoff_escalation_note = getVal("r-comp-handoff-esc");
       p.handoff_deescalation_note = getVal("r-comp-handoff-deesc");
       p.handoff_only_on_wrong_signal_escalation = getCheck("r-comp-handoff-only");
+      p.decision_cutoff = getVal("r-comp-dec-cutoff");
+      p.decision_apply_cutoff_to = getVal("r-comp-dec-apply");
+      p.decision_instructions = getVal("r-comp-dec-instructions");
       break;
   }
   return p;
@@ -1795,6 +2007,7 @@ document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") document.querySelectorAll(".modal").forEach((m) => closeModal(m.id));
     });
   wireProviderModal();
+  wireDecisionModals();
   wireRouteModal();
   wireModelModal();
   load();

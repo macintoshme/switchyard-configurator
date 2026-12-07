@@ -28,10 +28,13 @@ from switchyard_config.endpoints import (
 )
 from switchyard_config.files import clear_draft, rotate_backups, write_draft
 from switchyard_config.models import (
+    DECISION_FORMATS,
     ROUTE_EXTRA_FIELDS,
     ROUTE_TYPE_KEYS,
     ROUTE_TYPES,
     ConfigState,
+    DecisionClient,
+    DecisionTarget,
     Provider,
     Route,
     parse_ref,
@@ -170,6 +173,9 @@ def route_to_dict(r: Route) -> dict:
         "efficient_target": r.efficient_target,
         "picker": r.picker,
         "confidence_threshold": r.confidence_threshold,
+        "decision_cutoff": r.decision_cutoff,
+        "decision_apply_cutoff_to": r.decision_apply_cutoff_to,
+        "decision_instructions": r.decision_instructions,
         "capable_system_prompt": r.capable_system_prompt,
         "efficient_system_prompt": r.efficient_system_prompt,
         "handoff_escalation_note": r.handoff_escalation_note,
@@ -235,6 +241,44 @@ def provider_from_dict(d: dict) -> Provider:
     )
 
 
+def decision_client_to_dict(dc: DecisionClient) -> dict:
+    return {
+        "name": dc.name,
+        "format": dc.format,
+        "endpoint": dc.endpoint,
+        "api_key_env": dc.api_key_env,
+        "api_key": dc.api_key,
+        "timeout_ms": dc.timeout_ms,
+    }
+
+
+def decision_client_from_dict(d: dict) -> DecisionClient:
+    return DecisionClient(
+        name=_str(d.get("name")),
+        format=_str(d.get("format"), "system_one"),
+        endpoint=_str(d.get("endpoint")),
+        api_key_env=_str(d.get("api_key_env")),
+        api_key=_str(d.get("api_key")),
+        timeout_ms=_str(d.get("timeout_ms")),
+    )
+
+
+def decision_target_to_dict(dt: DecisionTarget) -> dict:
+    return {
+        "name": dt.name,
+        "id": dt.id,
+        "decision_client": dt.decision_client,
+    }
+
+
+def decision_target_from_dict(d: dict) -> DecisionTarget:
+    return DecisionTarget(
+        name=_str(d.get("name")),
+        id=_str(d.get("id")),
+        decision_client=_str(d.get("decision_client")),
+    )
+
+
 def route_from_dict(d: dict) -> Route:
     rtype = d.get("type") or "passthrough"
     # Unknown type keys (e.g. "vgr" loaded from routes.toml) are kept as
@@ -273,6 +317,9 @@ def route_from_dict(d: dict) -> Route:
         efficient_target=_str(d.get("efficient_target")),
         picker=_str(d.get("picker"), "efficient_first"),
         confidence_threshold=_str(d.get("confidence_threshold"), "0.5"),
+        decision_cutoff=_str(d.get("decision_cutoff")),
+        decision_apply_cutoff_to=_str(d.get("decision_apply_cutoff_to")),
+        decision_instructions=_str(d.get("decision_instructions")),
         capable_system_prompt=_str(d.get("capable_system_prompt")),
         efficient_system_prompt=_str(d.get("efficient_system_prompt")),
         handoff_escalation_note=_str(d.get("handoff_escalation_note")),
@@ -338,6 +385,64 @@ def validate_provider(p: Provider, state: ConfigState, editing_idx: int = -1) ->
             continue
         if other.name == p.name:
             return f"Provider name '{p.name}' is already in use"
+    return None
+
+
+def validate_decision_client(
+    dc: DecisionClient, state: ConfigState, editing_idx: int = -1
+) -> str | None:
+    if not dc.name:
+        return "Decision client name is required"
+    if err := _run_validator(validate_toml_identifier, dc.name, "Decision client name"):
+        return err
+    if dc.format not in DECISION_FORMATS:
+        return (
+            f"Decision format must be one of {', '.join(DECISION_FORMATS)} "
+            f"(got '{dc.format}')"
+        )
+    if not dc.endpoint:
+        return "Decision client endpoint is required"
+    if err := _run_validator(validate_toml_string_value, dc.endpoint, "Decision client endpoint"):
+        return err
+    if not dc.api_key_env:
+        # The server requires api_key_env on every decision client, and the
+        # known protocols (System One, OpenAI Decisions) always authenticate.
+        return "Decision client env var is required (e.g. OPENROUTER_API_KEY)"
+    if err := _run_validator(validate_env_var_name, dc.api_key_env, "Decision client env var"):
+        return err
+    if dc.timeout_ms.strip():
+        if err := _run_validator(
+            validate_int_field, dc.timeout_ms, "Decision client timeout", minimum=1
+        ):
+            return err
+    for i, other in enumerate(state.decision_clients):
+        if i == editing_idx:
+            continue
+        if other.name == dc.name:
+            return f"Decision client name '{dc.name}' is already in use"
+    return None
+
+
+def validate_decision_target(
+    dt: DecisionTarget, state: ConfigState, editing_idx: int = -1
+) -> str | None:
+    if not dt.name:
+        return "Decision target name is required"
+    if err := _run_validator(validate_toml_identifier, dt.name, "Decision target name"):
+        return err
+    if not dt.id:
+        return "Decision target id is required (e.g. typesafe/jev-1.13)"
+    if err := _run_validator(validate_toml_string_value, dt.id, "Decision target id"):
+        return err
+    if not dt.decision_client:
+        return "Decision target requires a decision client"
+    if dt.decision_client not in {c.name for c in state.decision_clients}:
+        return f"Decision target references unknown decision client '{dt.decision_client}'"
+    for i, other in enumerate(state.decision_targets):
+        if i == editing_idx:
+            continue
+        if other.name == dt.name:
+            return f"Decision target name '{dt.name}' is already in use"
     return None
 
 
@@ -570,6 +675,12 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
     # context_window is common to all route types (advertised via /v1/models).
     if err := _run_validator(validate_int_field, r.context_window, "Context window", minimum=1):
         return err
+    # Decision judge knobs (v0.4.0): the server enforces 0..1 on the cutoff.
+    if err := _run_validator(
+        validate_float_field, r.decision_cutoff, "Decision cutoff",
+        minimum=0.0, maximum=1.0,
+    ):
+        return err
     if not state.selected_models:
         return "No models available - configure providers and select models first"
     if r.id and r.id in r.model_refs():
@@ -760,6 +871,13 @@ def validate_for_save(state: ConfigState) -> str | None:
         return "No models selected"
     if not s.routes:
         return "No routes configured"
+    client_names = {c.name for c in s.decision_clients}
+    for t in s.decision_targets:
+        if t.decision_client not in client_names:
+            return (
+                f"Decision target '{t.name}' references unknown decision "
+                f"client '{t.decision_client}'"
+            )
     broken = broken_route_indices(s)
     if broken:
         names = [s.routes[i].name for i in broken]
@@ -778,8 +896,12 @@ def validate_for_save(state: ConfigState) -> str | None:
 
 
 def broken_route_indices(state: ConfigState) -> list[int]:
-    """Indices of non-passthrough routes referencing an unavailable model."""
-    available = state.valid_target_refs()
+    """Indices of non-passthrough routes referencing an unavailable model.
+
+    Classifier judges may also name a v0.4.0 decision target; those names
+    are valid references and never counted as broken.
+    """
+    available = state.valid_target_refs() | state.decision_target_names
     return [
         i for i, r in enumerate(state.routes)
         if r.type != "passthrough" and any(m not in available for m in r.model_refs())
@@ -808,6 +930,8 @@ class ConfigManager:
         model_extras: dict[str, dict] = {}
         target_extras: dict[str, dict] = {}
         top_extras: dict[str, object] = {}
+        decision_clients: list[DecisionClient] = []
+        decision_targets: list[DecisionTarget] = []
 
         if kube.in_cluster():
             # Kubernetes: the ConfigMap is the source of truth. First apply
@@ -825,6 +949,8 @@ class ConfigManager:
                 model_extras,
                 target_extras,
                 top_extras,
+                decision_clients,
+                decision_targets,
                 routes_err,
             ) = parse_routes_text(data.get("routes.toml", ""), source="routes.toml")
             try:
@@ -833,9 +959,16 @@ class ConfigManager:
             except json.JSONDecodeError:
                 meta = {}
         else:
-            existing_routes, providers, model_extras, target_extras, top_extras, routes_err = (
-                load_existing_routes(C.ROUTES_TOML)
-            )
+            (
+                existing_routes,
+                providers,
+                model_extras,
+                target_extras,
+                top_extras,
+                decision_clients,
+                decision_targets,
+                routes_err,
+            ) = load_existing_routes(C.ROUTES_TOML)
 
         if existing_routes:
             self.state.routes = existing_routes
@@ -849,6 +982,8 @@ class ConfigManager:
                 draft_extras,
                 draft_target_extras,
                 draft_top_extras,
+                draft_decision_clients,
+                draft_decision_targets,
                 draft_err,
             ) = load_existing_routes(C.ROUTES_DRAFT)
             if draft_routes or draft_providers:
@@ -857,11 +992,15 @@ class ConfigManager:
                 model_extras = draft_extras
                 target_extras = draft_target_extras
                 top_extras = draft_top_extras
+                decision_clients = draft_decision_clients
+                decision_targets = draft_decision_targets
                 self.draft_recovered = True
 
         self.state.model_extras = model_extras
         self.state.target_extras = target_extras
         self.state.top_extras = top_extras
+        self.state.decision_clients = decision_clients
+        self.state.decision_targets = decision_targets
 
         self.load_errors = list(
             dict.fromkeys(msg for msg in (routes_err, draft_err) if msg)
@@ -887,6 +1026,14 @@ class ConfigManager:
                     p.api_key = os.environ.get(p.api_key_env, "")
                 if not p.api_key:
                     p.api_key = read_env_var_from(C.ENV_FILE, p.api_key_env)
+        # Decision clients share the same token plumbing (Secret / .env).
+        for dc in self.state.decision_clients:
+            if not dc.api_key and dc.api_key_env:
+                dc.api_key = read_env_var_from(C.ENV_DRAFT, dc.api_key_env)
+                if not dc.api_key:
+                    dc.api_key = os.environ.get(dc.api_key_env, "")
+                if not dc.api_key:
+                    dc.api_key = read_env_var_from(C.ENV_FILE, dc.api_key_env)
 
         # No default provider is added automatically. Users must add providers via the UI or by supplying them in values.yaml.
 
@@ -918,6 +1065,8 @@ class ConfigManager:
         passthrough_count = len(s.routes) - len(custom_route_indices)
         return {
             "providers": [provider_to_dict(p) for p in s.providers],
+            "decision_clients": [decision_client_to_dict(dc) for dc in s.decision_clients],
+            "decision_targets": [decision_target_to_dict(dt) for dt in s.decision_targets],
             "routes": [route_to_dict(r) for r in s.routes],
             "custom_route_indices": custom_route_indices,
             "passthrough_count": passthrough_count,
@@ -1030,7 +1179,7 @@ class ConfigManager:
         return {
             "ok": True,
             "toml": generate_toml(preview_state),
-            "env": update_env_file(preview_state.providers),
+            "env": update_env_file(preview_state.providers, preview_state.decision_clients),
             "routes_path": refs["routes"],
             "env_path": refs["env"],
             "meta_path": refs["meta"],
@@ -1198,6 +1347,93 @@ class ConfigManager:
             self._sync()
             write_draft(self.state)
             return {"ok": True, "notification": "Provider deleted", "state": self.snapshot()}
+
+    # --- Decision clients / targets (v0.4.0 decision-model judges) ---
+
+    def upsert_decision_client(self, index: int, payload: dict) -> dict:
+        """Add (index -1) or update (index >= 0) a decision client."""
+        with self._lock:
+            dc = decision_client_from_dict(payload)
+            err = validate_decision_client(dc, self.state, index)
+            if err:
+                return {"ok": False, "error": err}
+            if index >= 0 and index < len(self.state.decision_clients):
+                old = self.state.decision_clients[index]
+                if old.name == dc.name:
+                    # Keep preserved unknown keys and an already-stored token
+                    # the form does not resubmit (password field semantics).
+                    dc.extra = dict(old.extra)
+                    if not dc.api_key:
+                        dc.api_key = old.api_key
+                self.state.decision_clients[index] = dc
+            else:
+                self.state.decision_clients.append(dc)
+            write_draft(self.state)
+            return {"ok": True,
+                    "notification": "Decision client updated" if index >= 0 else "Decision client added",
+                    "state": self.snapshot()}
+
+    def delete_decision_client(self, index: int) -> dict:
+        with self._lock:
+            if index < 0 or index >= len(self.state.decision_clients):
+                return {"ok": False, "error": "Decision client not found"}
+            dc = self.state.decision_clients[index]
+            used_by = [t.name for t in self.state.decision_targets
+                       if t.decision_client == dc.name]
+            if used_by:
+                return {"ok": False,
+                        "error": f"Decision client '{dc.name}' is used by decision "
+                                 f"target(s): {', '.join(used_by)}"}
+            del self.state.decision_clients[index]
+            write_draft(self.state)
+            return {"ok": True, "notification": "Decision client deleted",
+                    "state": self.snapshot()}
+
+    def upsert_decision_target(self, index: int, payload: dict) -> dict:
+        """Add (index -1) or update (index >= 0) a decision target."""
+        with self._lock:
+            dt = decision_target_from_dict(payload)
+            err = validate_decision_target(dt, self.state, index)
+            if err:
+                return {"ok": False, "error": err}
+            if index >= 0 and index < len(self.state.decision_targets):
+                old = self.state.decision_targets[index]
+                dt.extra = dict(old.extra)
+                if old.name != dt.name:
+                    # Routes reference targets by this table key; a rename
+                    # would silently dangle every judge pointing at it.
+                    referrers = [r.name for r in self.state.routes
+                                 if old.name and old.name in
+                                 (r.classifier_target, r.stage_classifier_target)]
+                    if referrers:
+                        return {"ok": False,
+                                "error": f"Decision target '{old.name}' is the judge of "
+                                         f"route(s): {', '.join(referrers)}. Delete and "
+                                         "recreate it instead of renaming."}
+                self.state.decision_targets[index] = dt
+            else:
+                self.state.decision_targets.append(dt)
+            write_draft(self.state)
+            return {"ok": True,
+                    "notification": "Decision target updated" if index >= 0 else "Decision target added",
+                    "state": self.snapshot()}
+
+    def delete_decision_target(self, index: int) -> dict:
+        with self._lock:
+            if index < 0 or index >= len(self.state.decision_targets):
+                return {"ok": False, "error": "Decision target not found"}
+            dt = self.state.decision_targets[index]
+            referrers = [r.name for r in self.state.routes
+                         if dt.name and dt.name in
+                         (r.classifier_target, r.stage_classifier_target)]
+            if referrers:
+                return {"ok": False,
+                        "error": f"Decision target '{dt.name}' is the judge of "
+                                 f"route(s): {', '.join(referrers)}"}
+            del self.state.decision_targets[index]
+            write_draft(self.state)
+            return {"ok": True, "notification": "Decision target deleted",
+                    "state": self.snapshot()}
 
     # --- Route operations ---
 
@@ -1482,6 +1718,11 @@ class ConfigManager:
             for p in temp_state.providers
             if p.api_key_env and p.api_key
         }
+        # Decision-model keys ride in the same Secret; both deployments
+        # load it via envFrom.
+        for dc in temp_state.decision_clients:
+            if dc.api_key_env and dc.api_key:
+                tokens[dc.api_key_env] = dc.api_key
         if tokens:
             kube.upsert_token_secret(tokens)
             lines.append(
@@ -1501,7 +1742,9 @@ class ConfigManager:
         )
         C.ROUTES_TOML.parent.mkdir(parents=True, exist_ok=True)
         C.ROUTES_TOML.write_text(generate_toml(temp_state))
-        C.ENV_FILE.write_text(update_env_file(temp_state.providers))
+        C.ENV_FILE.write_text(
+            update_env_file(temp_state.providers, temp_state.decision_clients)
+        )
         save_provider_meta(temp_state.providers, C.PROVIDER_META_FILE)
         lines = [
             display_path(str(C.ROUTES_TOML)),

@@ -91,7 +91,7 @@ failure_threshold = 3
 
 def _roundtrip(text, mutate=None):
     """parse → (mutate state) → generate → parse again; return new text."""
-    routes, providers, model_extras, target_extras, top_extras, err = (
+    routes, providers, model_extras, target_extras, top_extras, dcs, dts, err = (
         parse_routes_text(text)
     )
     assert err is None
@@ -101,12 +101,14 @@ def _roundtrip(text, mutate=None):
         model_extras=model_extras,
         target_extras=target_extras,
         top_extras=top_extras,
+        decision_clients=dcs,
+        decision_targets=dts,
     )
     if mutate:
         mutate(s)
     out = generate_toml(s)
     doc = tomllib.loads(out)
-    reparse_err = parse_routes_text(out)[5]
+    reparse_err = parse_routes_text(out)[7]
     assert reparse_err is None
     return out, doc
 
@@ -129,10 +131,11 @@ def manager(monkeypatch, tmp_path):
     monkeypatch.setattr(state_mod.C, "PROVIDER_META_FILE", tmp_path / "provider_meta.json")
     monkeypatch.setattr(state_mod.C, "PROVIDER_META_DRAFT", tmp_path / "provider_meta.json.draft")
     m = state_mod.ConfigManager()
-    routes, providers, me, te, top, err = parse_routes_text(CONFIG)
+    routes, providers, me, te, top, dcs, dts, err = parse_routes_text(CONFIG)
     assert err is None
     m.state = ConfigState(providers=providers, routes=routes, model_extras=me,
-                          target_extras=te, top_extras=top)
+                          target_extras=te, top_extras=top,
+                          decision_clients=dcs, decision_targets=dts)
     m.load_errors = []
     return m
 
@@ -144,6 +147,7 @@ def manager(monkeypatch, tmp_path):
 def test_top_level_tables_and_scalars_survive():
     out, doc = _roundtrip(CONFIG)
     assert doc["fallback_client"] == "vllm"
+    # decision clients/targets are now modeled, not carried in top_extras
     assert doc["decision_clients"]["jev"] == {
         "format": "system_one",
         "endpoint": "https://openrouter.ai/api/alpha/decisions",
@@ -157,9 +161,12 @@ def test_top_level_tables_and_scalars_survive():
 
 
 def test_top_extras_cleared_means_dropped():
-    _out, doc = _roundtrip(
-        CONFIG, mutate=lambda s: s.top_extras.clear()
-    )
+    def clear(s):
+        s.top_extras.clear()
+        s.decision_clients.clear()
+        s.decision_targets.clear()
+
+    _out, doc = _roundtrip(CONFIG, mutate=clear)
     assert "decision_clients" not in doc
     assert "fallback_client" not in doc
 
@@ -242,10 +249,10 @@ picker = "efficient_first"
 target = "t1"
 decision = { cutoff = 0.3 }
 """
-    routes, providers, extras, t_extras, top_extras, err = parse_routes_text(text)
+    routes, providers, extras, t_extras, top_extras, _dc, _dt, err = parse_routes_text(text)
     assert err is None
     st = routes[0]
-    assert st.classifier_extra == {"decision": {"cutoff": 0.3}}
+    assert st.decision_cutoff == "0.3"
     st.stage_classifier_enabled = "false"  # judge turned off in the UI
     s = ConfigState(providers=providers, routes=routes, model_extras=extras,
                     target_extras=t_extras, top_extras=top_extras)
@@ -259,7 +266,7 @@ decision = { cutoff = 0.3 }
 # ---------------------------------------------------------------------------
 
 def test_vgr_route_type_roundtrips():
-    routes, _p, _e, _t, _top, err = parse_routes_text(CONFIG)
+    routes, _p, _e, _t, _top, _dc, _dt, err = parse_routes_text(CONFIG)
     vg = next(r for r in routes if r.name == "vg")
     assert vg.type == "vgr" and vg.raw_type == "vgr" and vg.raw_mode == "verify"
 
@@ -295,7 +302,7 @@ def test_vgr_survives_ui_edit_round_trip(manager):
 
 
 def test_route_dict_roundtrip_keeps_raw_fields():
-    routes, _p, _e, _t, _top, err = parse_routes_text(CONFIG)
+    routes, _p, _e, _t, _top, _dc, _dt, err = parse_routes_text(CONFIG)
     vg = next(r for r in routes if r.name == "vg")
     back = route_from_dict(route_to_dict(vg))
     assert back.type == "vgr" and back.raw_type == "vgr" and back.raw_mode == "verify"
@@ -318,6 +325,6 @@ def test_form_coerced_type_cannot_rewrite_unmodeled_route(manager):
 
 
 def test_modeled_routes_have_no_raw_fields():
-    routes, _p, _e, _t, _top, err = parse_routes_text(CONFIG)
+    routes, _p, _e, _t, _top, _dc, _dt, err = parse_routes_text(CONFIG)
     quick = next(r for r in routes if r.name == "quick")
     assert quick.raw_type == "" and quick.raw_mode == ""
