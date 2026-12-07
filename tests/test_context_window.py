@@ -33,7 +33,7 @@ def test_context_window_roundtrip():
     s = _state_with_model(context_window="262144")
     text = generate_toml(s)
     assert "context_window = 262144" in text
-    routes, providers, extras, err = parse_routes_text(text)
+    routes, providers, extras, _, _, err = parse_routes_text(text)
     assert err is None
     assert routes[0].context_window == "262144"
 
@@ -42,7 +42,7 @@ def test_context_window_omitted_when_blank():
     s = _state_with_model()
     text = generate_toml(s)
     assert "context_window" not in text
-    routes, _, _, err = parse_routes_text(text)
+    routes, _, _, _, _, err = parse_routes_text(text)
     assert err is None
     assert routes[0].context_window == ""
 
@@ -58,7 +58,7 @@ def test_context_window_on_non_passthrough_route():
     s = ConfigState(providers=[prov], routes=[route])
     text = generate_toml(s)
     assert "context_window = 131072" in text
-    routes, _, _, err = parse_routes_text(text)
+    routes, _, _, _, _, err = parse_routes_text(text)
     assert err is None
     assert routes[0].type == "random"
     assert routes[0].context_window == "131072"
@@ -82,7 +82,7 @@ type = "passthrough"
 target = "target_0"
 context_window = 200000
 """
-    routes, _, _, err = parse_routes_text(text)
+    routes, _, _, _, _, err = parse_routes_text(text)
     assert err is None
     assert routes[0].context_window == "200000"
 

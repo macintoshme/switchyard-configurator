@@ -355,7 +355,7 @@ class StageRouterHandler(RouteHandler):
         if hb is not None:
             r["handoff_notes"] = hb
         if route.stage_classifier_enabled.strip() and route.stage_classifier_enabled.lower() == "true":
-            cb = _stage_classifier_block(route)
+            cb = _stage_classifier_block(route, tn)
             if cb is not None:
                 r["classifier"] = cb
         return r
@@ -481,6 +481,8 @@ class CompositeHandler(RouteHandler):
             stage_block["capable_target"] = tn(route.capable_target)
         if route.efficient_target:
             stage_block["efficient_target"] = tn(route.efficient_target)
+        if route.picker.strip():
+            stage_block["picker"] = route.picker
         if route.confidence_threshold.strip():
             stage_block["confidence_threshold"] = float(route.confidence_threshold)
         if route.recent_turn_window.strip():
@@ -504,7 +506,7 @@ class CompositeHandler(RouteHandler):
             stage_classifier_prompt=route.stage_classifier_prompt or "",
             stage_classifier_response_format_type=route.stage_classifier_response_format_type or "json_schema",
         )
-        cb = _stage_classifier_block(comp_route)
+        cb = _stage_classifier_block(comp_route, tn)
         if cb is not None:
             if route.classify_trigger.strip() and route.classify_trigger != "every_request":
                 cb["classify_trigger"] = route.classify_trigger

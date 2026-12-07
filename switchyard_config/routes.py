@@ -15,7 +15,7 @@ from .constants import (
     SELF_PROVIDER_NAME,
     SWITCHYARD_DEFAULT_PORT,
 )
-from .models import REF_SEP, ConfigState, Provider, Route, parse_ref, qualify_ref
+from .models import REF_SEP, ROUTE_TYPE_KEYS, ConfigState, Provider, Route, parse_ref, qualify_ref
 
 
 # ---------------------------------------------------------------------------
@@ -183,28 +183,159 @@ def validate_weights(
 # TOML loading
 # ---------------------------------------------------------------------------
 
+# Keys consumed by the loader at each level. Anything *not* listed (or
+# present with an unexpected type) is captured as round-trip extras and
+# re-emitted verbatim on save, so hand-authored content — e.g. v0.4.0
+# [decision_clients]/[decision_targets] tables or composite profile
+# sub-tables — survives edits made through the UI.
+_KNOWN_TOP_KEYS = frozenset({"schema_version", "llm_clients", "targets", "routes"})
+_KNOWN_CLIENT_KEYS = frozenset({"base_url", "api_key_env", "max_retries"})
+_KNOWN_TARGET_KEYS = frozenset({"id", "llm_client", "extra_body"})
+_KNOWN_ROUTE_KEYS = frozenset({
+    "id", "type", "mode", "context_window", "target", "targets", "weights",
+    "seed", "classifier_target", "weak_target", "strong_target",
+    "default_target", "base_threshold", "threshold_step", "classify_trigger",
+    "message_hash_fallback", "prompt", "response_format_type",
+    "max_output_tokens", "recent_turn_window", "response_schema", "policy",
+    "escalation", "capable_target", "efficient_target", "picker",
+    "confidence_threshold", "capable_system_prompt", "efficient_system_prompt",
+    "handoff_notes", "classifier", "executor_target", "advisor_target",
+    "max_reviews", "gate_stall_turns", "gate_trigger", "gate_trigger_pattern",
+    "gate_min_tool_results", "advisor_max_tokens", "advisor_temperature",
+    "transcript_max_chars", "fail_open", "reviewer_system_prompt",
+    "redo_feedback_prefix", "stage",
+})
+# Keys read inside the modeled sub-tables (classifier / stage_router judge
+# block, escalation table, handoff_notes table, policy table, composite
+# stage sub-table). Other keys of those tables become block extras.
+_CLASSIFIER_KEYS = frozenset({
+    "target", "base_threshold", "threshold_step", "recent_turn_window",
+    "prompt", "response_format_type", "classify_trigger",
+    "message_hash_fallback",
+})
+_ESCALATION_KEYS = frozenset({"confirmations", "recent_turn_window", "window_message_chars"})
+_HANDOFF_KEYS = frozenset({
+    "escalation_note", "deescalation_note", "only_on_wrong_signal_escalation",
+})
+_POLICY_KEYS = frozenset({"type", "selector"})
+_STAGE_KEYS = frozenset({
+    "capable_target", "efficient_target", "picker", "confidence_threshold",
+    "recent_turn_window", "capable_system_prompt", "efficient_system_prompt",
+    "handoff_notes", "classifier",
+})
+
+
+def _handoff_source_block(rcfg: dict, internal_type: str) -> dict | None:
+    """The handoff_notes block the loader reads for a raw route table.
+
+    Composite routes carry it inside the ``stage`` sub-table; every other
+    type reads it from the route table itself.
+    """
+    parent = rcfg
+    if internal_type == "composite" and isinstance(rcfg.get("stage"), dict):
+        parent = rcfg["stage"]
+    hb = parent.get("handoff_notes")
+    return hb if isinstance(hb, dict) else None
+
+
+def _route_extras(rcfg: dict, internal_type: str) -> dict:
+    """Keys of a raw route table that the loader does not consume.
+
+    Includes unknown keys (e.g. composite profile tables ``efficient`` /
+    ``capable``, v0.4.0 ``eligibility``/``infra``) and known keys that were
+    present with an unexpected type and therefore skipped. Route types the
+    configurator does not model (e.g. ``vgr``) keep *everything* except the
+    identity keys: their fields are not emitted by the serializer, so the
+    raw payload is the only faithful representation.
+    """
+    if internal_type not in ROUTE_TYPE_KEYS:
+        return {k: v for k, v in rcfg.items() if k not in ("id", "type", "mode")}
+    consumed = set(_KNOWN_ROUTE_KEYS)
+    checks = {
+        "classifier": isinstance(rcfg.get("classifier"), dict),
+        "escalation": isinstance(rcfg.get("escalation"), dict),
+        "policy": isinstance(rcfg.get("policy"), dict),
+        "targets": isinstance(rcfg.get("targets"), list),
+        "stage": internal_type == "composite" and isinstance(rcfg.get("stage"), dict),
+        # composite never reads a route-level handoff_notes table
+        "handoff_notes": internal_type != "composite"
+        and isinstance(rcfg.get("handoff_notes"), dict),
+    }
+    for key, ok in checks.items():
+        if not ok:
+            consumed.discard(key)
+    return {k: v for k, v in rcfg.items() if k not in consumed}
+
+
+def _is_target_ref_key(key: str) -> bool:
+    return key == "target" or key.endswith("_target")
+
+
+def _map_target_ref_values(obj: object, visit) -> object:
+    """Copy *obj*, running ``visit(value)`` over target-reference strings.
+
+    A value is treated as a target reference when it is a string under a
+    ``target``/``*_target`` key, or a string inside a dict-valued
+    ``targets`` table (the VGR-style ``targets = { efficient = ...,
+    capable = ... }`` shape). Everything else — prompts, numbers, mode
+    strings — is copied untouched.
+    """
+    if isinstance(obj, dict):
+        out: dict = {}
+        for k, v in obj.items():
+            if isinstance(v, str) and _is_target_ref_key(k):
+                out[k] = visit(v)
+            elif k == "targets" and isinstance(v, dict):
+                out[k] = {
+                    kk: (visit(vv) if isinstance(vv, str) else _map_target_ref_values(vv, visit))
+                    for kk, vv in v.items()
+                }
+            else:
+                out[k] = _map_target_ref_values(v, visit)
+        return out
+    if isinstance(obj, list):
+        return [_map_target_ref_values(x, visit) for x in obj]
+    return obj
+
+
+def _extra_target_refs(route) -> list[str]:
+    """Model references hidden inside a route's preserved extras payloads."""
+    refs: list[str] = []
+
+    def collect(value: str) -> str:
+        refs.append(value)
+        return value
+
+    for field in ("extra", "classifier_extra", "escalation_extra",
+                  "handoff_extra", "policy_extra", "stage_extra"):
+        payload = getattr(route, field, None)
+        if payload:
+            _map_target_ref_values(payload, collect)
+    return refs
+
+
 def load_existing_routes(
     path: Path,
-) -> tuple[list[Route], list[Provider], dict[str, dict], str | None]:
+) -> tuple[list[Route], list[Provider], dict[str, dict], dict[str, dict], dict[str, object], str | None]:
     """Parse an existing routes.toml file into routes + providers + extras.
 
-    Returns ``(routes, providers, model_extras, error)``. On a TOML parse
-    error, returns ``([], [], {}, error_message)`` so the caller can surface
-    the problem instead of silently treating a corrupt file as empty. A
-    missing file is not an error — returns ``([], [], {}, None)``.
+    Returns ``(routes, providers, model_extras, target_extras, top_extras,
+    error)``. On a TOML parse error, returns empty collections plus the
+    error message so the caller can surface the problem instead of silently
+    treating a corrupt file as empty. A missing file is not an error.
     """
     if not path.exists():
-        return [], [], {}, None
+        return [], [], {}, {}, {}, None
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as e:
-        return [], [], {}, f"{path.name}: {e}"
+        return [], [], {}, {}, {}, f"{path.name}: {e}"
     return parse_routes_text(text, source=path.name)
 
 
 def parse_routes_text(
     text: str, source: str = "routes.toml"
-) -> tuple[list[Route], list[Provider], dict[str, dict], str | None]:
+) -> tuple[list[Route], list[Provider], dict[str, dict], dict[str, dict], dict[str, object], str | None]:
     """Parse routes.toml content into routes + providers + extras.
 
     Text-based twin of :func:`load_existing_routes` for sources that are not
@@ -214,17 +345,29 @@ def parse_routes_text(
     can edit routes without re-fetching. Each target's ``extra_body`` (if
     any) is collected into a ``model id -> dict`` map.
 
-    On a TOML parse error, returns ``([], [], {}, error_message)``.
+    Content the configurator does not model is captured for round-tripping:
+    unknown client keys on ``Provider.extra``, unknown target keys in
+    ``target_extras``, unknown route/sub-table keys on the ``Route`` extras
+    fields, and unknown top-level tables/scalars in ``top_extras``.
+
+    On a TOML parse error, returns empty collections plus the error message.
     """
     routes: list[Route] = []
     providers: list[Provider] = []
     model_extras: dict[str, dict] = {}
+    target_extras: dict[str, dict] = {}
+    top_extras: dict[str, object] = {}
     provider_by_name: dict[str, Provider] = {}
 
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        return routes, providers, model_extras, f"{source}: {e}"
+        return routes, providers, model_extras, target_extras, top_extras, f"{source}: {e}"
+
+    # Anything the loader does not consume at the top level (decision
+    # clients/targets, fallback_client, future tables ...) is preserved
+    # verbatim and re-emitted on save.
+    top_extras = {k: v for k, v in data.items() if k not in _KNOWN_TOP_KEYS}
 
     # LLM clients — one Provider per [llm_clients.*] block
     clients = data.get("llm_clients", {})
@@ -234,6 +377,7 @@ def parse_routes_text(
             endpoint=client_cfg.get("base_url", ""),
             api_key_env=client_cfg.get("api_key_env", ""),
             max_retries=client_cfg.get("max_retries", 2),
+            extra={k: v for k, v in client_cfg.items() if k not in _KNOWN_CLIENT_KEYS},
         )
         providers.append(provider)
         provider_by_name[client_name] = provider
@@ -247,6 +391,7 @@ def parse_routes_text(
     target_client_for: dict[str, str] = {}
     client_models: dict[str, set[str]] = {}
     extra_per_target: dict[str, dict] = {}
+    unknown_per_target: dict[str, dict] = {}
     for tname, tcfg in targets.items():
         mid = tcfg.get("id", "")
         client = tcfg.get("llm_client", "")
@@ -263,6 +408,9 @@ def parse_routes_text(
         extra = tcfg.get("extra_body")
         if mid and isinstance(extra, dict) and extra and client:
             extra_per_target[tname] = extra
+        unknown = {k: v for k, v in tcfg.items() if k not in _KNOWN_TARGET_KEYS}
+        if unknown and mid:
+            unknown_per_target[tname] = unknown
 
     # Model ids offered by more than one provider need qualified refs.
     model_clients: dict[str, set[str]] = {}
@@ -281,6 +429,9 @@ def parse_routes_text(
         extra = extra_per_target.get(tname)
         if extra is not None and client:
             model_extras[target_to_model[tname]] = extra
+        unknown = unknown_per_target.get(tname)
+        if unknown is not None:
+            target_extras.setdefault(target_to_model[tname], {}).update(unknown)
 
     # Routes
     raw_routes = data.get("routes", {})
@@ -300,6 +451,13 @@ def parse_routes_text(
             internal_type = rtype
 
         route = Route(name=rname, id=rid, type=internal_type)
+        if internal_type not in ROUTE_TYPE_KEYS:
+            # Unmodeled route type (e.g. "vgr"): remember the raw TOML
+            # type/mode so a save re-emits them, and carry the rest of the
+            # table through route.extra (see _route_extras).
+            route.raw_type = rtype
+            if isinstance(rmode, str):
+                route.raw_mode = rmode
 
         def _resolve(key: str) -> str:
             """Resolve a target-name reference to a model ref (if known).
@@ -470,9 +628,44 @@ def parse_routes_text(
         for m in route.model_refs():
             _ensure_model_in_providers(m, providers)
 
+        # Round-trip extras: everything the loader above did not consume.
+        # Target-name references inside these payloads are resolved to model
+        # refs now (target numbering is regenerated on save) and re-numbered
+        # again at emit time.
+        route.extra = _route_extras(rcfg, internal_type)
+        if isinstance(rcfg.get("classifier"), dict):
+            route.classifier_extra = {
+                k: v for k, v in rcfg["classifier"].items() if k not in _CLASSIFIER_KEYS
+            }
+        if isinstance(rcfg.get("escalation"), dict):
+            route.escalation_extra = {
+                k: v for k, v in rcfg["escalation"].items() if k not in _ESCALATION_KEYS
+            }
+        hb_block = _handoff_source_block(rcfg, internal_type)
+        if hb_block is not None:
+            route.handoff_extra = {
+                k: v for k, v in hb_block.items() if k not in _HANDOFF_KEYS
+            }
+        if isinstance(rcfg.get("policy"), dict):
+            route.policy_extra = {
+                k: v for k, v in rcfg["policy"].items() if k not in _POLICY_KEYS
+            }
+        if internal_type == "composite" and isinstance(rcfg.get("stage"), dict):
+            route.stage_extra = {
+                k: v for k, v in rcfg["stage"].items() if k not in _STAGE_KEYS
+            }
+        resolve_target = lambda name: target_to_model.get(name, name)  # noqa: E731
+        for attr in ("extra", "classifier_extra", "escalation_extra",
+                     "handoff_extra", "policy_extra", "stage_extra"):
+            payload = getattr(route, attr)
+            if payload:
+                setattr(route, attr, _map_target_ref_values(payload, resolve_target))
+        for ref in _extra_target_refs(route):
+            _ensure_model_in_providers(ref, providers)
+
         routes.append(route)
 
-    return routes, providers, model_extras, None
+    return routes, providers, model_extras, target_extras, top_extras, None
 
 
 def _ensure_model_in_providers(model_ref: str, providers: list[Provider]) -> None:
@@ -550,19 +743,20 @@ def _parse_bool(value: str, default: bool) -> bool:
     return value.strip().lower() in ("true", "1", "yes", "on")
 
 
-def _stage_classifier_block(route: Route) -> dict | None:
+def _stage_classifier_block(route: Route, tn) -> dict | None:
     """Build the ``[routes.X.classifier]`` sub-table shared by stage_router
     and composite routes. Returns ``None`` when the block should be omitted.
 
-    For a standalone stage_router the block is emitted only when
-    ``stage_classifier_enabled`` is true. For composite the block is always
-    present (the classifier is the point of the route), so the caller passes
-    a route whose ``stage_classifier_enabled`` is forced true.
+    ``tn`` maps model refs to this save's target names (same as every other
+    target reference). For a standalone stage_router the block is emitted
+    only when ``stage_classifier_enabled`` is true. For composite the block
+    is always present (the classifier is the point of the route), so the
+    caller passes a route whose ``stage_classifier_enabled`` is forced true.
     """
     if not _parse_bool(route.stage_classifier_enabled, False):
         return None
     block: dict[str, object] = {
-        "target": route.stage_classifier_target,
+        "target": tn(route.stage_classifier_target),
         "base_threshold": float(route.stage_classifier_base_threshold or "0.5"),
     }
     step = route.stage_classifier_threshold_step.strip()
@@ -599,6 +793,47 @@ def _handoff_notes_block(route: Route) -> dict | None:
     return block
 
 
+def _apply_route_extras(r: dict, route: Route, remap) -> None:
+    """Merge a route's preserved extras into its freshly built TOML dict.
+
+    Extras sit *under* the modeled values: unknown keys are added only when
+    absent, and unknown sub-table keys merge below the modeled ones. Block
+    extras are dropped together with their block (e.g. a stage_router judge
+    turned off in the UI), except the composite ``stage`` table, which is
+    re-created when it only carries unmodeled keys. ``remap`` rewrites model
+    refs inside the payloads to the freshly generated target names.
+    """
+    if route.extra:
+        mapped = _map_target_ref_values(route.extra, remap)
+        for key, value in mapped.items():
+            if key not in r:
+                r[key] = value
+    # (block, extras field, parent table holding the block)
+    stage = r.get("stage") if route.type == "composite" else None
+    if route.type == "composite" and route.stage_extra:
+        mapped_stage = _map_target_ref_values(route.stage_extra, remap)
+        if isinstance(stage, dict):
+            mapped_stage.update(stage)
+            stage = r["stage"] = mapped_stage
+        else:
+            stage = r["stage"] = mapped_stage
+    handoff_parent = stage if isinstance(stage, dict) else r
+    for block, attr, parent in (
+        ("classifier", "classifier_extra", r),
+        ("escalation", "escalation_extra", r),
+        ("policy", "policy_extra", r),
+        ("handoff_notes", "handoff_extra", handoff_parent),
+    ):
+        ex = getattr(route, attr)
+        if not ex:
+            continue
+        cur = parent.get(block)
+        if isinstance(cur, dict):
+            merged = _map_target_ref_values(ex, remap)
+            merged.update(cur)
+            parent[block] = merged
+
+
 def generate_toml(s: ConfigState) -> str:
     """Generate routes.toml content from config state.
 
@@ -614,11 +849,13 @@ def generate_toml(s: ConfigState) -> str:
     # ---- llm_clients (one sub-table per provider) ----
     clients: dict[str, dict] = {}
     for provider in s.providers:
-        entry: dict[str, object] = {
-            "format": "openai_chat",
-            "base_url": provider.endpoint,
-            "max_retries": provider.max_retries,
-        }
+        # Preserved unknown keys go first; the modeled fields always win.
+        # ``format`` rides in extras (e.g. a hand-set "anthropic") since the
+        # UI does not model it — hence setdefault, not assignment.
+        entry: dict[str, object] = dict(provider.extra)
+        entry.setdefault("format", "openai_chat")
+        entry["base_url"] = provider.endpoint
+        entry["max_retries"] = provider.max_retries
         if provider.api_key_env:
             entry["api_key_env"] = provider.api_key_env
         clients[provider.name] = entry
@@ -675,13 +912,32 @@ def generate_toml(s: ConfigState) -> str:
             continue
         for ref in route.model_refs():
             assign_target(ref)
+        # Models referenced only from preserved extras payloads (e.g. a
+        # composite profile table's stage knobs) still need a target table.
+        for ref in _extra_target_refs(route):
+            assign_target(ref)
 
     # ---- targets (all grouped together) ----
     targets: dict[str, dict] = {}
     for model_ref in target_order:
         model_id, client = resolve_ref(model_ref)
         tname = target_map[(model_id, client)]
-        entry: dict[str, object] = {"id": model_id, "llm_client": client}
+        # Unmodeled [targets.*] keys are preserved under the modeled ones,
+        # looked up like model_extras: canonical first, then every spelling.
+        t_unknown: dict = {}
+        for key in (
+            s.canonical_ref(client, model_id),
+            model_ref,
+            f"{client}{REF_SEP}{model_id}",
+            model_id,
+        ):
+            found = s.target_extras.get(key)
+            if found:
+                t_unknown = dict(found)
+                break
+        entry: dict[str, object] = dict(t_unknown)
+        entry["id"] = model_id
+        entry["llm_client"] = client
         # Per-model extra_body (capability flags, provider-specific request
         # params) — emitted as a sub-table; the server merges it into every
         # request body sent to this model's provider. Keyed by the canonical
@@ -823,7 +1079,7 @@ def generate_toml(s: ConfigState) -> str:
                 hb = _handoff_notes_block(route)
                 if hb is not None:
                     r["handoff_notes"] = hb
-                cb = _stage_classifier_block(route)
+                cb = _stage_classifier_block(route, tn)
                 if cb is not None:
                     r["classifier"] = cb
 
@@ -862,6 +1118,8 @@ def generate_toml(s: ConfigState) -> str:
                     stage_block["capable_target"] = tn(route.capable_target)
                 if route.efficient_target:
                     stage_block["efficient_target"] = tn(route.efficient_target)
+                if route.picker.strip():
+                    stage_block["picker"] = route.picker
                 if route.confidence_threshold.strip():
                     stage_block["confidence_threshold"] = float(route.confidence_threshold)
                 stw = route.recent_turn_window.strip()
@@ -885,7 +1143,7 @@ def generate_toml(s: ConfigState) -> str:
                     stage_classifier_prompt=route.stage_classifier_prompt or "",
                     stage_classifier_response_format_type=route.stage_classifier_response_format_type or "json_schema",
                 )
-                cb = _stage_classifier_block(comp_route)
+                cb = _stage_classifier_block(comp_route, tn)
                 if cb is not None:
                     if route.classify_trigger.strip() and route.classify_trigger != "every_request":
                         cb["classify_trigger"] = route.classify_trigger
@@ -898,9 +1156,18 @@ def generate_toml(s: ConfigState) -> str:
         cw = route.context_window.strip()
         if cw:
             r["context_window"] = int(cw)
+        # Round-trip extras (unknown keys, sub-table keys, profile tables),
+        # with their model refs re-numbered to this save's target names.
+        _apply_route_extras(r, route, lambda ref: tn(ref) or ref)  # noqa: B023
         routes[route.name] = r
     if routes:
         doc["routes"] = routes
+
+    # Unmodeled top-level content (decision_clients/decision_targets,
+    # fallback_client, future tables) — emitted verbatim after the modeled
+    # tables; tomli_w hoists scalar keys above tables in the output.
+    for key, value in s.top_extras.items():
+        doc.setdefault(key, value)
 
 
     header = "# Generated by configure.py - NeMo Switchyard route configuration\n"

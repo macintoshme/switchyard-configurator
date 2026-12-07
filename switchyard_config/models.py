@@ -130,6 +130,11 @@ class Route:
     name: str = ""  # local TOML table name (e.g., "smart", "fast")
     id: str = ""  # model ID clients send (e.g., "switchyard/smart")
     type: str = "passthrough"  # one of ROUTE_TYPE_KEYS
+    # Route types the configurator does not model (e.g. "vgr") keep their
+    # raw TOML type/mode here so a save re-emits them unchanged; the
+    # modeled fields simply stay empty for them.
+    raw_type: str = ""
+    raw_mode: str = ""
 
     # Common (all route types): token count advertised by the switchyard
     # server's GET /v1/models for this route as data[].context_length.
@@ -207,8 +212,26 @@ class Route:
     reviewer_system_prompt: str = ""  # overrides APPROVE/REDO contract
     redo_feedback_prefix: str = ""  # overrides prefix before a REDO plan
 
+    # --- Round-trip extras (preserve unknown config on save) ---
+    # Keys of the route table the configurator does not model, captured at
+    # load time and re-emitted verbatim at save time. ``extra`` holds
+    # unknown keys of the route table itself (including dotted sub-tables
+    # like composite profiles ``[routes.X.efficient]``); the ``*_extra``
+    # maps hold unknown keys *inside* the modeled sub-tables and are merged
+    # under the modeled values (modeled wins). Target-name references found
+    # inside these payloads are resolved to model refs at load time and
+    # re-numbered to fresh target names at emit time.
+    extra: dict = field(default_factory=dict)
+    classifier_extra: dict = field(default_factory=dict)
+    escalation_extra: dict = field(default_factory=dict)
+    handoff_extra: dict = field(default_factory=dict)
+    policy_extra: dict = field(default_factory=dict)
+    stage_extra: dict = field(default_factory=dict)
+
     def toml_type(self) -> str:
         """Return the TOML route type for this route."""
+        if self.raw_type:
+            return self.raw_type
         for key, (_, toml_type, _) in zip(ROUTE_TYPE_KEYS, ROUTE_TYPES):
             if key == self.type:
                 return toml_type
@@ -216,6 +239,8 @@ class Route:
 
     def toml_mode(self) -> str:
         """Return the TOML mode for this route, or empty string if none."""
+        if self.raw_type:
+            return self.raw_mode
         for key, (_, _, mode) in zip(ROUTE_TYPE_KEYS, ROUTE_TYPES):
             if key == self.type:
                 return mode
@@ -275,6 +300,23 @@ class Provider:
     # are copied onto the auto passthrough route's context_window, which is
     # what gets advertised and saved.
     model_context: dict[str, int] = field(default_factory=dict)
+    # Unmodeled [llm_clients.*] keys (e.g. a hand-set ``format``) captured
+    # at load time and re-emitted verbatim; modeled keys win on merge.
+    extra: dict = field(default_factory=dict)
+
+
+# Route fields that carry round-trip extras (see Route). Used by the UI
+# layer to carry them across route edits without a front-end round-trip.
+ROUTE_EXTRA_FIELDS: tuple[str, ...] = (
+    "extra",
+    "classifier_extra",
+    "escalation_extra",
+    "handoff_extra",
+    "policy_extra",
+    "stage_extra",
+    "raw_type",
+    "raw_mode",
+)
 
 
 @dataclass
@@ -286,6 +328,13 @@ class ConfigState:
     # into every request body sent to that model's provider. Capability
     # flags (supports_images, ...) ride here too — see the Models tab.
     model_extras: dict[str, dict] = field(default_factory=dict)
+    # Unknown per-target keys (everything in [targets.*] except id,
+    # llm_client and extra_body), keyed like model_extras by model ref and
+    # re-emitted verbatim on save.
+    target_extras: dict[str, dict] = field(default_factory=dict)
+    # Unknown top-level content (e.g. [decision_clients], [decision_targets],
+    # fallback_client) captured at load time and re-emitted verbatim.
+    top_extras: dict[str, object] = field(default_factory=dict)
 
     @property
     def selected_models(self) -> list[str]:

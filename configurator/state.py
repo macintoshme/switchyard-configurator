@@ -28,6 +28,7 @@ from switchyard_config.endpoints import (
 )
 from switchyard_config.files import clear_draft, rotate_backups, write_draft
 from switchyard_config.models import (
+    ROUTE_EXTRA_FIELDS,
     ROUTE_TYPE_KEYS,
     ROUTE_TYPES,
     ConfigState,
@@ -141,6 +142,8 @@ def route_to_dict(r: Route) -> dict:
         "name": r.name,
         "id": r.id,
         "type": r.type,
+        "raw_type": r.raw_type,
+        "raw_mode": r.raw_mode,
         "context_window": r.context_window,
         "target": r.target,
         "targets": list(r.targets),
@@ -234,12 +237,16 @@ def provider_from_dict(d: dict) -> Provider:
 
 def route_from_dict(d: dict) -> Route:
     rtype = d.get("type") or "passthrough"
-    if rtype not in ROUTE_TYPE_KEYS:
-        rtype = "passthrough"
+    # Unknown type keys (e.g. "vgr" loaded from routes.toml) are kept as
+    # submitted: the edit path re-attaches their raw_type/raw_mode and
+    # extras, so the route stays an opaque pass-through. The form's type
+    # select only offers modeled types, so new routes are always known.
     return Route(
         name=_str(d.get("name")),
         id=_str(d.get("id")),
         type=rtype,
+        raw_type=_str(d.get("raw_type")),
+        raw_mode=_str(d.get("raw_mode")),
         context_window=_str(d.get("context_window")),
         target=_str(d.get("target")),
         targets=_str_list(d.get("targets")),
@@ -799,6 +806,8 @@ class ConfigManager:
         routes_err: str | None = None
         meta: dict = {}
         model_extras: dict[str, dict] = {}
+        target_extras: dict[str, dict] = {}
+        top_extras: dict[str, object] = {}
 
         if kube.in_cluster():
             # Kubernetes: the ConfigMap is the source of truth. First apply
@@ -810,16 +819,21 @@ class ConfigManager:
             except RuntimeError as e:
                 self.load_errors.append(str(e))
             data = kube.load_config_data()
-            existing_routes, providers, model_extras, routes_err = parse_routes_text(
-                data.get("routes.toml", ""), source="routes.toml"
-            )
+            (
+                existing_routes,
+                providers,
+                model_extras,
+                target_extras,
+                top_extras,
+                routes_err,
+            ) = parse_routes_text(data.get("routes.toml", ""), source="routes.toml")
             try:
                 parsed_meta = json.loads(data.get("provider_meta.json") or "{}")
                 meta = parsed_meta if isinstance(parsed_meta, dict) else {}
             except json.JSONDecodeError:
                 meta = {}
         else:
-            existing_routes, providers, model_extras, routes_err = (
+            existing_routes, providers, model_extras, target_extras, top_extras, routes_err = (
                 load_existing_routes(C.ROUTES_TOML)
             )
 
@@ -829,16 +843,25 @@ class ConfigManager:
 
         draft_err: str | None = None
         if C.ROUTES_DRAFT.exists():
-            draft_routes, draft_providers, draft_extras, draft_err = (
-                load_existing_routes(C.ROUTES_DRAFT)
-            )
+            (
+                draft_routes,
+                draft_providers,
+                draft_extras,
+                draft_target_extras,
+                draft_top_extras,
+                draft_err,
+            ) = load_existing_routes(C.ROUTES_DRAFT)
             if draft_routes or draft_providers:
                 self.state.routes = draft_routes
                 self.state.providers = draft_providers
                 model_extras = draft_extras
+                target_extras = draft_target_extras
+                top_extras = draft_top_extras
                 self.draft_recovered = True
 
         self.state.model_extras = model_extras
+        self.state.target_extras = target_extras
+        self.state.top_extras = top_extras
 
         self.load_errors = list(
             dict.fromkeys(msg for msg in (routes_err, draft_err) if msg)
@@ -1157,6 +1180,8 @@ class ConfigManager:
                     # Keep the detected-context cache while editing a provider
                     # in place (a model refresh replaces it anyway).
                     p.model_context = old.model_context
+                    # ...and the unmodeled client keys preserved from TOML.
+                    p.extra = dict(old.extra)
                 self.state.providers[index] = p
             else:
                 self.state.providers.append(p)
@@ -1180,13 +1205,30 @@ class ConfigManager:
         """Add (index -1) or update (index >= 0) a route."""
         with self._lock:
             r = route_from_dict(payload)
+            old: Route | None = (
+                self.state.routes[index]
+                if 0 <= index < len(self.state.routes)
+                else None
+            )
+            if old is not None and old.raw_type and r.type != old.type:
+                # The form's type select only offers modeled types, so a
+                # resubmitted unmodeled route (e.g. "vgr") comes back with a
+                # coerced type; keep the stored opaque one. Converting such a
+                # route is a delete + recreate.
+                r.type = old.type
+            if old is not None and old.type == r.type:
+                # Carry round-trip extras across the edit; the form only
+                # knows modeled fields. A type change is a different
+                # schema, so old extras are dropped.
+                for f in ROUTE_EXTRA_FIELDS:
+                    setattr(r, f, getattr(old, f))
             err = validate_route(r, self.state, index)
             if err:
                 result: dict = {"ok": False, "error": err}
                 if "keeps only one target per (provider, model)" in err:
                     result["fix"] = {"action": "normalize-refs"}
                 return result
-            if index >= 0 and index < len(self.state.routes):
+            if old is not None:
                 self.state.routes[index] = r
             else:
                 self.state.routes.append(r)
