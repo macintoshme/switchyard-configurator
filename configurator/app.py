@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .state import manager
+from .canned import app as canned_app
 from switchyard_config import hints as model_hints
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -68,6 +69,10 @@ class DecisionClientPayload(BaseModel):
 
 class DecisionTargetPayload(BaseModel):
     target: dict
+
+
+class CannedPayload(BaseModel):
+    canned: dict
 
 
 class ModelExtrasPayload(BaseModel):
@@ -179,6 +184,25 @@ def delete_decision_target(index: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Canned responses (static policy declines served by the /canned endpoint)
+# ---------------------------------------------------------------------------
+
+@app.post("/api/canned")
+def add_canned(payload: CannedPayload) -> dict:
+    return manager.upsert_canned(-1, payload.canned)
+
+
+@app.put("/api/canned/{index}")
+def update_canned(index: int, payload: CannedPayload) -> dict:
+    return manager.upsert_canned(index, payload.canned)
+
+
+@app.delete("/api/canned/{index}")
+def delete_canned(index: int) -> dict:
+    return manager.delete_canned(index)
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -244,6 +268,13 @@ def discard() -> dict:
 @app.post("/api/restart")
 def restart() -> dict:
     return manager.restart()
+
+
+# ---------------------------------------------------------------------------
+# Canned-response data plane (mounted sub-app: /canned/v1/..., /canned/metrics)
+# ---------------------------------------------------------------------------
+
+app.mount("/canned", canned_app)
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,8 @@
 
 When the configurator runs inside Kubernetes (the in-cluster service-account
 config loads), the ConfigMap named by ``CONFIGMAP_NAME`` is the source of
-truth for ``routes.toml`` and ``provider_meta.json`` instead of local files.
+truth for ``routes.toml``, ``provider_meta.json`` and
+``canned_responses.json`` instead of local files.
 
 A second, code-maintained ConfigMap (``SEED_CONFIGMAP_NAME``, rendered by
 the Helm chart from ``values.routesToml``) can override it: whenever the
@@ -201,6 +202,8 @@ def plan_seed_sync(seed_data: dict[str, str] | None, runtime: dict | None) -> di
     data: dict[str, str | None] = {"routes.toml": seed_routes}
     if "provider_meta.json" in seed_data:
         data["provider_meta.json"] = seed_data["provider_meta.json"]
+    if "canned_responses.json" in seed_data:
+        data["canned_responses.json"] = seed_data["canned_responses.json"]
 
     if runtime is None:
         return {"action": "create", "checksum": checksum, "data": dict(data)}
@@ -223,6 +226,9 @@ def plan_seed_sync(seed_data: dict[str, str] | None, runtime: dict | None) -> di
         if "provider_meta.json" not in seed_data:
             # Drop display-name metadata belonging to the replaced content.
             data["provider_meta.json"] = None
+        if "canned_responses.json" not in seed_data:
+            # Same for canned responses referencing the replaced content.
+            data["canned_responses.json"] = None
         return {"action": "sync", "checksum": checksum, "data": data}
 
     return {"action": "none"}

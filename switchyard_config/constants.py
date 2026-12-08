@@ -26,6 +26,27 @@ MAX_BACKUPS = 5
 PROVIDER_META_FILE = ROUTES_TOML.parent / "provider_meta.json"
 PROVIDER_META_DRAFT = DRAFT_DIR / "provider_meta.json.draft"
 
+# Canned responses: static "decline" replies (e.g. policy / PII refusals)
+# served by the configurator's /canned endpoint in place of a real model.
+# The messages cannot live in routes.toml (the server's schema rejects
+# unknown fields), so they ride in this sidecar — same pattern as the
+# provider metadata above.
+CANNED_META_FILE = ROUTES_TOML.parent / "canned_responses.json"
+CANNED_META_DRAFT = DRAFT_DIR / "canned_responses.json.draft"
+
+# Synthetic provider whose "models" are the canned responses. Generated
+# routes.toml points its base_url at the configurator's canned endpoint
+# (env CANNED_BASE_URL; the default fits local dev, where the configurator
+# and the switchyard server run on the same host).
+CANNED_PROVIDER_NAME = "switchyard_canned"
+CANNED_DEFAULT_MODEL_PREFIX = "switchyard/decline-"
+CANNED_BASE_URL_ENV = "CANNED_BASE_URL"
+CANNED_DEFAULT_BASE_URL = "http://localhost:8080/canned/v1"
+# Env var holding the shared bearer token between switchyard and the
+# canned endpoint. Set on both deployments by the Helm chart; when unset,
+# the endpoint is unauthenticated (local dev / compose).
+CANNED_API_KEY_ENV = "CANNED_API_TOKEN"
+
 # Base URL of the running switchyard server (Kubernetes: the Service DNS name;
 # locally: localhost). Used for status checks; restarts are not managed here.
 SWITCHYARD_URL = os.environ.get("SWITCHYARD_URL", "http://localhost:4000")

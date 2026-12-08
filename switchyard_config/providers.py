@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .constants import SELF_PROVIDER_NAME
+from .constants import CANNED_PROVIDER_NAME, SELF_PROVIDER_NAME
 from .models import Provider
 
 
@@ -79,7 +79,8 @@ def provider_meta_json(providers: list[Provider]) -> str:
     """
     meta: dict[str, dict] = {}
     for p in providers:
-        if p.name == SELF_PROVIDER_NAME:
+        # Synthetic providers keep their display name in code, not in meta.
+        if p.name in (SELF_PROVIDER_NAME, CANNED_PROVIDER_NAME):
             continue
         # Only persist when the user set something non-default.
         if p.display_name.strip():

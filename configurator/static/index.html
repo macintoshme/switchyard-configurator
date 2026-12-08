@@ -182,6 +182,45 @@
     </div>
   </div>
 
+  <!-- Canned response edit modal (static policy declines served by /canned) -->
+  <div id="canned-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="canned-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="canned-modal-title">Add Canned Response</h2>
+        <button class="icon-btn" data-close="canned-modal" title="Close" aria-label="Close dialog">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid2">
+          <label>Name
+            <input id="cr-name" placeholder="pii" />
+            <span class="help">Short identifier (sidecar key). Keep it lowercase, no spaces.</span>
+          </label>
+          <label>Model ID
+            <input id="cr-model-id" placeholder="switchyard/decline-pii" />
+            <span class="help">The model id this reply is served for: route targets pick it, and clients may call it directly through its auto passthrough route.</span>
+          </label>
+        </div>
+        <label>Decline message
+          <textarea id="cr-message" rows="4" placeholder="I can't process this request because it appears to contain personal data."></textarea>
+          <span class="help">Returned verbatim as the assistant's reply; the request itself is never forwarded to any model or logged. The message is static — it must not quote the prompt.</span>
+        </label>
+        <div class="grid2">
+          <label>Finish reason
+            <select id="cr-finish">
+              <option value="stop">stop</option>
+              <option value="content_filter">content_filter</option>
+            </select>
+            <span class="help">"stop" guarantees every client displays the message; some clients genericize or hide text served with "content_filter".</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-close="canned-modal">Cancel</button>
+        <button class="btn primary" id="cr-save">Save Canned Response</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Route edit modal -->
   <div id="route-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="route-modal-title">
     <div class="modal-card">

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .constants import SELF_PROVIDER_NAME
+from .constants import CANNED_DEFAULT_MODEL_PREFIX, CANNED_PROVIDER_NAME, SELF_PROVIDER_NAME
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +36,11 @@ def parse_ref(ref: str) -> tuple[str, str] | None:
     if sep and provider and model:
         return provider, model
     return None
+
+
+def canned_model_id(name: str) -> str:
+    """Default served model id for the canned response *name*."""
+    return f"{CANNED_DEFAULT_MODEL_PREFIX}{name}"
 
 
 # Route type -> (label, toml type, optional toml mode)
@@ -410,6 +415,31 @@ class DecisionTarget:
     extra: dict = field(default_factory=dict)
 
 
+# finish_reason values the canned endpoint may report. ``stop`` guarantees
+# every client displays the declined-with-reason message; some clients
+# special-case ``content_filter`` and may genericize the text.
+CANNED_FINISH_REASONS: list[str] = ["stop", "content_filter"]
+
+
+@dataclass
+class CannedResponse:
+    """A static conversation-ending reply served by the configurator.
+
+    A security / PII / policy decision routes to a canned response the
+    same way it routes to any model: the synthetic
+    :data:`CANNED_PROVIDER_NAME` provider serves one model per canned
+    response, and the canned endpoint answers any request for that model
+    with :attr:`message` instead of calling an upstream. The message text
+    never enters routes.toml (the server rejects unknown client fields);
+    it lives in the ``canned_responses.json`` sidecar.
+    """
+
+    name: str = ""  # sidecar key, e.g., "pii" (TOML-safe identifier)
+    model_id: str = ""  # model id served, e.g., "switchyard/decline-pii"
+    message: str = ""  # static reply (one language; never echoes input)
+    finish_reason: str = "stop"  # one of CANNED_FINISH_REASONS
+
+
 # Route fields that carry round-trip extras (see Route). Used by the UI
 # layer to carry them across route edits without a front-end round-trip.
 ROUTE_EXTRA_FIELDS: tuple[str, ...] = (
@@ -446,6 +476,16 @@ class ConfigState:
     # decision ids ([decision_targets]) usable as classifier judges.
     decision_clients: list[DecisionClient] = field(default_factory=list)
     decision_targets: list[DecisionTarget] = field(default_factory=list)
+    # Static conversation-ending replies served by the configurator's
+    # canned endpoint through the synthetic switchyard_canned provider.
+    canned: list[CannedResponse] = field(default_factory=list)
+
+    @property
+    def canned_model_ids(self) -> list[str]:
+        """Model ids served by the canned provider (defaulted, deduped)."""
+        return list(dict.fromkeys(
+            c.model_id or canned_model_id(c.name) for c in self.canned
+        ))
 
     @property
     def decision_target_names(self) -> set[str]:
@@ -522,6 +562,10 @@ class ConfigState:
                     "model": m,
                     "provider": p.name,
                     "ambiguous": counts.get(m, 0) > 1,
+                    # Canned models are provider-served like any other, but
+                    # their auto passthrough carries permissive capability
+                    # flags (see ensure_passthrough_routes).
+                    "canned": p.name == CANNED_PROVIDER_NAME,
                 })
         return options
 

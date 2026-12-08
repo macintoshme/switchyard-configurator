@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import graphlib
 import math
+import os
 import re
 import tomllib
 import tomli_w
@@ -11,6 +12,10 @@ from .validation import ValidationError
 from pathlib import Path
 
 from .constants import (
+    CANNED_API_KEY_ENV,
+    CANNED_BASE_URL_ENV,
+    CANNED_DEFAULT_BASE_URL,
+    CANNED_PROVIDER_NAME,
     ENV_FILE,
     SELF_PROVIDER_NAME,
     SWITCHYARD_DEFAULT_PORT,
@@ -1579,6 +1584,71 @@ def sync_self_provider(state: ConfigState) -> None:
     self_provider.selected_models = list(route_ids)
 
 
+# ---------------------------------------------------------------------------
+# Canned-response provider (policy refusals)
+# ---------------------------------------------------------------------------
+
+def _canned_base_url() -> str:
+    """OpenAI-compatible /v1 base URL of the configurator's canned endpoint."""
+    return os.environ.get(CANNED_BASE_URL_ENV, "").strip() or CANNED_DEFAULT_BASE_URL
+
+
+def canned_auth_enabled() -> bool:
+    """True when a shared bearer token guards the canned endpoint.
+
+    The chart sets ``CANNED_API_TOKEN`` on both deployments; the generated
+    client then names the env var (the token itself never enters TOML).
+    Unset means unauthenticated (local dev / compose)."""
+    return bool(os.environ.get(CANNED_API_KEY_ENV, ""))
+
+
+def sync_canned_provider(state: ConfigState) -> None:
+    """Maintain the synthetic canned-response provider.
+
+    The provider's model list is derived from the configured canned
+    responses (sidecar state), so routes — classifiers with policy targets,
+    stage routers, anything that names a target — can point a decision at a
+    static decline exactly like at a real model. With at least one canned
+    response the provider exists; without, it is removed and the stale
+    passthrough filter in the state manager cleans up its direct routes.
+
+    Also (re-)tags the canned models' auto passthrough routes with
+    permissive capability flags: the server treats an omitted ``vision`` as
+    false and answers such requests with HTTP 400 *before* dispatch, which
+    would defeat the point — a decline must be a graceful message even for
+    image- or tool-carrying agent requests.
+    """
+    model_ids = state.canned_model_ids
+    canned_provider: Provider | None = None
+    for p in state.providers:
+        if p.name == CANNED_PROVIDER_NAME:
+            canned_provider = p
+            break
+    if not model_ids:
+        if canned_provider is not None:
+            state.providers = [
+                p for p in state.providers if p.name != CANNED_PROVIDER_NAME
+            ]
+        return
+    if canned_provider is None:
+        canned_provider = Provider(name=CANNED_PROVIDER_NAME)
+        state.providers.append(canned_provider)
+    canned_provider.display_name = "Canned responses"
+    canned_provider.endpoint = _canned_base_url()
+    canned_provider.api_key_env = CANNED_API_KEY_ENV if canned_auth_enabled() else ""
+    canned_provider.api_key = ""  # the token comes from the pod env
+    canned_provider.max_retries = 0  # static replies; nothing to recover
+    canned_provider.available_models = list(model_ids)
+    canned_provider.selected_models = list(model_ids)
+
+    # Repair capability flags on the auto passthroughs (direct exposure).
+    id_set = set(model_ids)
+    for r in state.routes:
+        if is_auto_passthrough(r) and r.id in id_set:
+            r.extra.setdefault("tool_calling", True)
+            r.extra.setdefault("vision", True)
+
+
 def find_route_cycles(state: ConfigState) -> list[list[str]]:
     """Find cycles in the route dependency graph.
 
@@ -1629,14 +1699,22 @@ def auto_passthrough_name(model_id: str) -> str:
     return f"passthrough_{safe}"
 
 
-def _passthrough_route_for(model_id: str) -> Route:
-    """Build the auto-generated passthrough route for a model id."""
-    return Route(
+def _passthrough_route_for(model_id: str, canned: bool = False) -> Route:
+    """Build the auto-generated passthrough route for a model id.
+
+    Canned models get permissive capability flags (see
+    :func:`sync_canned_provider`): they ride as unmodeled route keys and
+    round-trip through the route extras.
+    """
+    route = Route(
         name=auto_passthrough_name(model_id),
         id=model_id,
         type="passthrough",
         target=model_id,
     )
+    if canned:
+        route.extra = {"tool_calling": True, "vision": True}
+    return route
 
 
 def is_auto_passthrough(route: Route) -> bool:
@@ -1678,11 +1756,13 @@ def ensure_passthrough_routes(
     for opt in model_options:
         if isinstance(opt, str):
             model_id = opt
+            canned = False
         else:
             if opt.get("ambiguous"):
                 continue
             model_id = opt["model"]
+            canned = bool(opt.get("canned"))
         if model_id in existing_ids:
             continue
-        new_routes.append(_passthrough_route_for(model_id))
+        new_routes.append(_passthrough_route_for(model_id, canned=canned))
     return new_routes

@@ -19,6 +19,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from switchyard_config import constants as C
 from switchyard_config import hints as model_hints
 from switchyard_config import kube
+from switchyard_config.canned import (
+    canned_responses_from_text,
+    canned_responses_json,
+    canned_to_dict as canned_to_dict_core,
+    load_canned_responses,
+    save_canned_responses,
+)
 from switchyard_config.endpoints import (
     fetch_model_contexts,
     fetch_models_from_endpoint,
@@ -28,16 +35,19 @@ from switchyard_config.endpoints import (
 )
 from switchyard_config.files import clear_draft, rotate_backups, write_draft
 from switchyard_config.models import (
+    CANNED_FINISH_REASONS,
     DECISION_FORMATS,
     ROUTE_EXTRA_FIELDS,
     ROUTE_TYPE_KEYS,
     ROUTE_TYPES,
     VGR_ACTIVE_APPROVAL,
+    CannedResponse,
     ConfigState,
     DecisionClient,
     DecisionTarget,
     Provider,
     Route,
+    canned_model_id,
     parse_ref,
     qualify_ref,
 )
@@ -50,6 +60,7 @@ from switchyard_config.providers import (
     save_provider_meta,
 )
 from switchyard_config.routes import (
+    canned_auth_enabled,
     ensure_passthrough_routes,
     find_route_cycles,
     generate_toml,
@@ -57,6 +68,7 @@ from switchyard_config.routes import (
     load_existing_routes,
     parse_routes_text,
     read_env_var_from,
+    sync_canned_provider,
     sync_self_provider,
     update_env_file,
     validate_env_var_name,
@@ -82,6 +94,28 @@ def display_path(p: str) -> str:
     if p.startswith("/app/"):
         return "./" + p[len("/app/"):]
     return p
+
+
+# ---------------------------------------------------------------------------
+# Canned-response served counters (process-lifetime, in-memory)
+# ---------------------------------------------------------------------------
+# The canned endpoint (configurator/canned.py) records every decline it
+# serves here; the configurator UI surfaces the counts and /canned/metrics
+# exports them as Prometheus counters. The proxy also counts the calls per
+# model (switchyard_requests_total), so this is the live UI view.
+
+_canned_served: dict[str, int] = {}
+_canned_served_lock = threading.Lock()
+
+
+def record_canned_served(model_id: str) -> None:
+    with _canned_served_lock:
+        _canned_served[model_id] = _canned_served.get(model_id, 0) + 1
+
+
+def canned_served_counts() -> dict[str, int]:
+    with _canned_served_lock:
+        return dict(_canned_served)
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +174,7 @@ def provider_to_dict(p: Provider) -> dict:
         "selected_models": list(p.selected_models),
         "model_context": dict(p.model_context),
         "is_self": p.name == C.SELF_PROVIDER_NAME,
+        "is_canned": p.name == C.CANNED_PROVIDER_NAME,
         "display_label": provider_display_name(p),
     }
 
@@ -300,6 +335,25 @@ def decision_target_from_dict(d: dict) -> DecisionTarget:
         id=_str(d.get("id")),
         decision_client=_str(d.get("decision_client")),
     )
+
+
+def canned_from_dict(d: dict) -> CannedResponse:
+    name = _str(d.get("name")).strip()
+    mid = _str(d.get("model_id")).strip() or canned_model_id(name)
+    return CannedResponse(
+        name=name,
+        model_id=mid,
+        message=str(d.get("message", "")),
+        # Not sanitized here: validate_canned reports an unknown finish
+        # reason to the user (only the sidecar parser sanitizes silently).
+        finish_reason=_str(d.get("finish_reason")) or "stop",
+    )
+
+
+def canned_to_dict(c: CannedResponse, served: int) -> dict:
+    d = canned_to_dict_core(c)
+    d["served"] = served
+    return d
 
 
 def route_from_dict(d: dict) -> Route:
@@ -488,6 +542,55 @@ def validate_decision_target(
             continue
         if other.name == dt.name:
             return f"Decision target name '{dt.name}' is already in use"
+    return None
+
+
+# Reply length cap: the message is a static decline shown as an assistant
+# turn, so anything longer than a few paragraphs is a paste mistake.
+_MAX_CANNED_MESSAGE = 4000
+
+
+def validate_canned(
+    c: CannedResponse, state: ConfigState, editing_idx: int = -1
+) -> str | None:
+    """Validate one canned response; the provider/model machinery does the
+    rest (model ids are plain strings, uniqueness among real models too)."""
+    if not c.name:
+        return "Canned response name is required"
+    if err := _run_validator(validate_toml_identifier, c.name, "Canned response name"):
+        return err
+    if not c.model_id:
+        return "Model ID is required (e.g. switchyard/decline-pii)"
+    if "|" in c.model_id:
+        return "Model ID may not contain '|' (reserved as the provider separator)"
+    if err := _run_validator(validate_toml_string_value, c.model_id, "Model ID"):
+        return err
+    if not c.message.strip():
+        return "The decline message is required - it is the reply clients receive"
+    if len(c.message) > _MAX_CANNED_MESSAGE:
+        return f"Decline message is too long ({len(c.message)} > {_MAX_CANNED_MESSAGE} chars)"
+    # Messages arrive from forms/JSON, so control chars (other than plain
+    # line breaks) are paste artifacts; TOML strings would carry them oddly.
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", c.message):
+        return "Decline message may not contain control characters"
+    if c.finish_reason not in CANNED_FINISH_REASONS:
+        return f"Finish reason must be one of {', '.join(CANNED_FINISH_REASONS)}"
+    names = {x.name for i, x in enumerate(state.canned) if i != editing_idx}
+    if c.name in names:
+        return f"Canned response name '{c.name}' is already in use"
+    # The canned models are served like provider models: a model id another
+    # provider serves would make route references ambiguous (and suppress
+    # the auto passthrough that exposes the decline directly).
+    if c.model_id in {x.model_id for i, x in enumerate(state.canned) if i != editing_idx}:
+        return f"Canned model ID '{c.model_id}' is already in use"
+    for p in state.providers:
+        if p.name == C.CANNED_PROVIDER_NAME:
+            continue
+        if c.model_id in p.selected_models:
+            return (
+                f"Model ID '{c.model_id}' is already served by provider "
+                f"'{p.name}' - pick a distinct ID for the canned response"
+            )
     return None
 
 
@@ -1026,6 +1129,10 @@ class ConfigManager:
         self.state = ConfigState()
         self.load_errors: list[str] = []
         self.draft_recovered = False
+        # Last *saved* canned list (deep copy): the canned endpoint serves
+        # this, not the working state, so unsaved edits never answer live
+        # traffic and the messages always match the live routes.toml.
+        self.saved_canned: list[CannedResponse] = []
         self._load_initial()
 
     # --- Initial load (mirrors SwitchyardConfigApp.__init__) ---
@@ -1033,6 +1140,7 @@ class ConfigManager:
     def _load_initial(self) -> None:
         routes_err: str | None = None
         meta: dict = {}
+        canned: list[CannedResponse] = []
         model_extras: dict[str, dict] = {}
         target_extras: dict[str, dict] = {}
         top_extras: dict[str, object] = {}
@@ -1064,6 +1172,7 @@ class ConfigManager:
                 meta = parsed_meta if isinstance(parsed_meta, dict) else {}
             except json.JSONDecodeError:
                 meta = {}
+            canned = canned_responses_from_text(data.get("canned_responses.json"))
         else:
             (
                 existing_routes,
@@ -1075,10 +1184,16 @@ class ConfigManager:
                 decision_targets,
                 routes_err,
             ) = load_existing_routes(C.ROUTES_TOML)
+            canned = load_canned_responses(C.CANNED_META_FILE)
 
         if existing_routes:
             self.state.routes = existing_routes
         self.state.providers = providers
+
+        # The canned endpoint serves the persisted list; snapshot it before
+        # any draft recovery folds unsaved edits into the working state.
+        from copy import deepcopy
+        self.saved_canned = deepcopy(canned)
 
         draft_err: str | None = None
         if C.ROUTES_DRAFT.exists():
@@ -1101,12 +1216,17 @@ class ConfigManager:
                 decision_clients = draft_decision_clients
                 decision_targets = draft_decision_targets
                 self.draft_recovered = True
+        if C.CANNED_META_DRAFT.exists():
+            # Canned edits draft independently (the sidecar is its own file).
+            canned = load_canned_responses(C.CANNED_META_DRAFT)
+            self.draft_recovered = True
 
         self.state.model_extras = model_extras
         self.state.target_extras = target_extras
         self.state.top_extras = top_extras
         self.state.decision_clients = decision_clients
         self.state.decision_targets = decision_targets
+        self.state.canned = canned
 
         self.load_errors = list(
             dict.fromkeys(msg for msg in (routes_err, draft_err) if msg)
@@ -1148,6 +1268,10 @@ class ConfigManager:
     # --- Passthrough / self-provider sync ---
 
     def _sync(self) -> None:
+        # The canned provider first: its model list must be current before
+        # the stale-passthrough filter and the target/passthrough passes
+        # consult the provider set.
+        sync_canned_provider(self.state)
         selected = self.state.valid_target_refs()
         self.state.routes = [
             r for r in self.state.routes
@@ -1173,6 +1297,11 @@ class ConfigManager:
             "providers": [provider_to_dict(p) for p in s.providers],
             "decision_clients": [decision_client_to_dict(dc) for dc in s.decision_clients],
             "decision_targets": [decision_target_to_dict(dt) for dt in s.decision_targets],
+            "canned": [
+                canned_to_dict(c, canned_served_counts().get(c.model_id, 0))
+                for c in s.canned
+            ],
+            "canned_auth": canned_auth_enabled(),
             "routes": [route_to_dict(r) for r in s.routes],
             "custom_route_indices": custom_route_indices,
             "passthrough_count": passthrough_count,
@@ -1226,7 +1355,10 @@ class ConfigManager:
         rows: list[dict] = []
         counts = self.state.model_provider_counts()
         for p in self.state.providers:
-            if p.name == C.SELF_PROVIDER_NAME:
+            # self (route chaining) has no upstream to tune; canned models
+            # are configured as responses, not models — they live on the
+            # Providers tab's canned section instead.
+            if p.name in (C.SELF_PROVIDER_NAME, C.CANNED_PROVIDER_NAME):
                 continue
             for m in p.selected_models:
                 ref = self.state.canonical_ref(p.name, m)
@@ -1257,11 +1389,13 @@ class ConfigManager:
                 "routes": f"configmap/{name}: routes.toml",
                 "env": "Kubernetes Secrets (providers[].secret)",
                 "meta": f"configmap/{name}: provider_meta.json",
+                "canned": f"configmap/{name}: canned_responses.json",
             }
         return {
             "routes": display_path(str(C.ROUTES_TOML)),
             "env": display_path(str(C.ENV_FILE)),
             "meta": display_path(str(C.PROVIDER_META_FILE)),
+            "canned": display_path(str(C.CANNED_META_FILE)),
         }
 
     def _state_with_passthrough(self) -> ConfigState:
@@ -1296,6 +1430,7 @@ class ConfigManager:
             C.ROUTES_DRAFT.exists()
             or C.ENV_DRAFT.exists()
             or C.PROVIDER_META_DRAFT.exists()
+            or C.CANNED_META_DRAFT.exists()
         )
 
     def discard_draft(self) -> dict:
@@ -1343,7 +1478,7 @@ class ConfigManager:
             results: list[tuple[int, str, list[str] | None, dict[str, int], str]] = []
             targets = [
                 (i, p) for i, p in enumerate(self.state.providers)
-                if p.name != C.SELF_PROVIDER_NAME
+                if p.name not in (C.SELF_PROVIDER_NAME, C.CANNED_PROVIDER_NAME)
             ]
             with ThreadPoolExecutor(max_workers=max(1, len(targets))) as ex:
                 futs = {
@@ -1539,6 +1674,67 @@ class ConfigManager:
             del self.state.decision_targets[index]
             write_draft(self.state)
             return {"ok": True, "notification": "Decision target deleted",
+                    "state": self.snapshot()}
+
+    # --- Canned responses (static policy declines) ---
+
+    def _canned_referrers(self, model_id: str) -> list[str]:
+        """Custom (non-auto-passthrough) routes referencing *model_id*."""
+        return [
+            r.name for r in self.state.routes
+            if not is_auto_passthrough(r) and model_id in r.model_refs()
+        ]
+
+    def upsert_canned(self, index: int, payload: dict) -> dict:
+        """Add (index -1) or update (index >= 0) a canned response."""
+        with self._lock:
+            c = canned_from_dict(payload)
+            err = validate_canned(c, self.state, index)
+            if err:
+                return {"ok": False, "error": err}
+            if index >= 0 and index < len(self.state.canned):
+                old = self.state.canned[index]
+                if old.model_id != c.model_id:
+                    # Routes target canned models by id; a rename would
+                    # dangle every custom route pointing at the old one.
+                    referrers = self._canned_referrers(old.model_id)
+                    if referrers:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"Model ID '{old.model_id}' is a target of route(s): "
+                                f"{', '.join(referrers)}. Edit those routes first "
+                                "instead of renaming."
+                            ),
+                        }
+                self.state.canned[index] = c
+            else:
+                self.state.canned.append(c)
+            self._sync()
+            write_draft(self.state)
+            return {"ok": True,
+                    "notification": "Canned response updated" if index >= 0
+                                    else "Canned response added",
+                    "state": self.snapshot()}
+
+    def delete_canned(self, index: int) -> dict:
+        with self._lock:
+            if index < 0 or index >= len(self.state.canned):
+                return {"ok": False, "error": "Canned response not found"}
+            c = self.state.canned[index]
+            referrers = self._canned_referrers(c.model_id)
+            if referrers:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Canned response '{c.name}' is a target of route(s): "
+                        f"{', '.join(referrers)}. Edit those routes first."
+                    ),
+                }
+            del self.state.canned[index]
+            self._sync()
+            write_draft(self.state)
+            return {"ok": True, "notification": "Canned response deleted",
                     "state": self.snapshot()}
 
     # --- Route operations ---
@@ -1790,6 +1986,11 @@ class ConfigManager:
                     lines = self._save_to_files(temp_state)
                 clear_draft()
                 self.draft_recovered = False
+                # The canned endpoint starts serving the new messages only
+                # now — before this point the live config still matches the
+                # previously saved list.
+                from copy import deepcopy
+                self.saved_canned = deepcopy(temp_state.canned)
             except (OSError, RuntimeError) as e:
                 return {"ok": False, "error": f"Save failed: {e}", "title": "Save Failed"}
 
@@ -1811,14 +2012,20 @@ class ConfigManager:
         """
         toml_text = generate_toml(temp_state)
         meta_text = provider_meta_json(temp_state.providers)
+        canned_text = canned_responses_json(temp_state.canned)
         data = {"routes.toml": toml_text}
         if meta_text:
             data["provider_meta.json"] = meta_text
+        # Always carry the canned key: the JSON removes it (None) when the
+        # last canned response was deleted, keeping the sidecar truthful.
+        data["canned_responses.json"] = canned_text or None
         kube.patch_config_data(data)
         name = kube.configmap_name()
         lines = [f"configmap/{name}: routes.toml"]
         if meta_text:
             lines.append(f"configmap/{name}: provider_meta.json")
+        if canned_text:
+            lines.append(f"configmap/{name}: canned_responses.json")
         tokens = {
             p.api_key_env: p.api_key
             for p in temp_state.providers
@@ -1846,21 +2053,30 @@ class ConfigManager:
             if load_provider_meta(C.PROVIDER_META_FILE)
             else None
         )
+        canned_bak = (
+            rotate_backups(C.CANNED_META_FILE)
+            if load_canned_responses(C.CANNED_META_FILE)
+            else None
+        )
         C.ROUTES_TOML.parent.mkdir(parents=True, exist_ok=True)
         C.ROUTES_TOML.write_text(generate_toml(temp_state))
         C.ENV_FILE.write_text(
             update_env_file(temp_state.providers, temp_state.decision_clients)
         )
         save_provider_meta(temp_state.providers, C.PROVIDER_META_FILE)
+        save_canned_responses(temp_state.canned, C.CANNED_META_FILE)
         lines = [
             display_path(str(C.ROUTES_TOML)),
             display_path(str(C.ENV_FILE)),
             display_path(str(C.PROVIDER_META_FILE)),
         ]
+        if canned_responses_json(temp_state.canned):
+            lines.append(display_path(str(C.CANNED_META_FILE)))
         for name, bak in (
             ("routes", routes_bak),
             ("env", env_bak),
             ("meta", meta_bak),
+            ("canned", canned_bak),
         ):
             if bak:
                 lines.append(f"Backup {name}: {display_path(str(bak))}")

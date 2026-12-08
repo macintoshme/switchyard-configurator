@@ -205,7 +205,7 @@ function renderTab(name) {
 
 function renderOverview() {
   const st = S.state;
-  const visibleProviders = st.providers.filter((p) => !p.is_self);
+  const visibleProviders = st.providers.filter((p) => !p.is_self && !p.is_canned);
   const notes = [];
   if (st.draft_recovered) notes.push("<strong>Recovered unsaved changes</strong> from a previous session - save them on the Review screen to commit.");
   if (st.load_errors && st.load_errors.length)
@@ -249,7 +249,7 @@ function renderOverview() {
 
 function renderProviders() {
   const st = S.state;
-  const visible = st.providers.filter((p) => !p.is_self);
+  const visible = st.providers.filter((p) => !p.is_self && !p.is_canned);
   let html = `<h2 class="section">Step 1: LLM Providers</h2>
     <p class="sub">OpenAI-compatible LLM endpoints (OpenAI, Ollama, LM Studio, vLLM, ...). Each is probed and its model
     list fetched automatically. Use <code>host.docker.internal</code> to reach services running on the host machine.</p>`;
@@ -263,7 +263,7 @@ function renderProviders() {
       <tr><th>Provider</th><th>Endpoint</th><th>Models</th><th style="text-align:right">Actions</th></tr>`;
     let idx = 0;
     for (const p of st.providers) {
-      if (p.is_self) continue;
+      if (p.is_self || p.is_canned) continue;
       html += `<tr>
         <td><b>${escapeHtml(p.display_label)}</b> <span class="tag">${escapeHtml(p.name)}</span></td>
         <td class="mono">${escapeHtml(p.endpoint)}</td>
@@ -283,6 +283,7 @@ function renderProviders() {
   </div>`;
 
   html += decisionModelsHtml();
+  html += cannedHtml();
   const el = document.getElementById("pane-providers");
   el.innerHTML = html;
 
@@ -315,6 +316,7 @@ function renderProviders() {
       applyState(r); renderProviders();
     });
   wireDecisionModelsPane(el);
+  wireCannedPane(el);
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +405,109 @@ function wireDecisionModelsPane(el) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Canned responses: static conversation-ending replies served by the
+// configurator itself (/canned). Policy/PII declines a decision can route
+// to; they behave like models everywhere a target is picked.
+// ---------------------------------------------------------------------------
+
+function cannedHtml() {
+  const st = S.state;
+  const list = st.canned || [];
+  const endpoint = ((st.providers.find((p) => p.is_canned) || {}).endpoint)
+    || "/canned/v1";
+  let html = `<h2 class="section">Canned responses</h2>
+    <p class="sub">Static decline replies the configurator serves itself (endpoint <code>${escapeHtml(endpoint)}</code>,
+    synthetic provider <code>switchyard_canned</code>). Point a classifier decision, stage tier, or any route target at one
+    and the conversation ends with its message instead of a model call — the request is never forwarded anywhere.
+    ${st.canned_auth ? "Serving requires the shared bearer token (chart-managed)." : "Auth token not configured: the endpoint is open to in-cluster callers only."}</p>`;
+  if (!list.length) {
+    html += `<div class="empty">No canned responses yet.</div>`;
+  } else {
+    html += `<div class="table-wrapper"><table>
+      <tr><th>Name</th><th>Model ID</th><th>Reply</th><th>Finish</th><th>Served</th><th style="text-align:right">Actions</th></tr>`;
+    list.forEach((c, i) => {
+      const msg = c.message.length > 70 ? c.message.slice(0, 70) + "…" : c.message;
+      html += `<tr>
+        <td><b>${escapeHtml(c.name)}</b></td>
+        <td class="mono">${escapeHtml(c.model_id)}</td>
+        <td>${escapeHtml(msg)}</td>
+        <td><span class="tag">${escapeHtml(c.finish_reason)}</span></td>
+        <td><b>${c.served}</b></td>
+        <td style="text-align:right">
+          <button class="btn small" data-edit-canned="${i}">Edit</button>
+          <button class="btn small danger" data-del-canned="${i}">Delete</button>
+        </td>
+      </tr>`;
+    });
+    html += `</table></div>`;
+  }
+  html += `<div style="display:flex; gap:10px; margin-top:10px">
+    <button class="btn primary" id="add-canned">Add Canned Response</button>
+  </div>`;
+  return html;
+}
+
+function wireCannedPane(el) {
+  el.querySelector("#add-canned").onclick = () => openCannedModal(null, -1);
+  el.querySelectorAll("[data-edit-canned]").forEach((b) =>
+    b.onclick = () => {
+      const i = parseInt(b.dataset.editCanned, 10);
+      openCannedModal((S.state.canned || [])[i], i);
+    });
+  el.querySelectorAll("[data-del-canned]").forEach((b) =>
+    b.onclick = async () => {
+      const i = parseInt(b.dataset.delCanned, 10);
+      if (!confirm("Delete this canned response?")) return;
+      const r = await api(`/api/canned/${i}`, { method: "DELETE" });
+      if (!r.ok) { toast("Delete failed", r.error, "err"); return; }
+      applyState(r); renderProviders();
+    });
+}
+
+let CANNED = { editingIdx: -1 };
+
+function openCannedModal(c, index) {
+  CANNED.editingIdx = index;
+  document.getElementById("canned-modal-title").textContent =
+    index >= 0 ? "Edit Canned Response" : "Add Canned Response";
+  document.getElementById("cr-name").value = c ? c.name : "";
+  document.getElementById("cr-model-id").value = c ? c.model_id : "";
+  document.getElementById("cr-finish").value = c ? c.finish_reason : "stop";
+  document.getElementById("cr-message").value = c ? c.message : "";
+  showModal("canned-modal");
+}
+
+function wireCannedModals() {
+  document.getElementById("cr-name").addEventListener("input", () => {
+    // The model-ID field is a default preview of what the backend derives
+    // from the name; anything the user types themselves is left alone.
+    const mid = document.getElementById("cr-model-id");
+    if (CANNED.editingIdx < 0 && (!mid.value || mid.value.startsWith("switchyard/decline-"))) {
+      const n = document.getElementById("cr-name").value.trim();
+      mid.value = n ? `switchyard/decline-${n}` : "";
+    }
+  });
+  document.getElementById("cr-save").onclick = () =>
+    busyButton(document.getElementById("cr-save"), "Saving...", async () => {
+      const canned = {
+        name: document.getElementById("cr-name").value.trim(),
+        model_id: document.getElementById("cr-model-id").value.trim(),
+        finish_reason: document.getElementById("cr-finish").value,
+        message: document.getElementById("cr-message").value.trim(),
+      };
+      const body = { canned };
+      const r = CANNED.editingIdx >= 0
+        ? await api(`/api/canned/${CANNED.editingIdx}`, { method: "PUT", body })
+        : await api("/api/canned", { body });
+      if (!r.ok) { toast("Validation", r.error, "err"); return; }
+      applyState(r);
+      closeModal("canned-modal");
+      renderProviders();
+      toast(r.notification || "Canned response saved", "", "ok");
+    });
+}
+
 let DCLI = { editingIdx: -1 };
 let DTGT = { editingIdx: -1 };
 
@@ -485,7 +590,7 @@ function wireDecisionModals() {
 function stateProviderIndex(displayIdx) {
   let d = -1;
   for (let i = 0; i < S.state.providers.length; i++) {
-    if (S.state.providers[i].is_self) continue;
+    if (S.state.providers[i].is_self || S.state.providers[i].is_canned) continue;
     d++;
     if (d === displayIdx) return i;
   }
@@ -695,7 +800,7 @@ function renderModelLegend(providers) {
 
 function renderRoutes() {
   const st = S.state;
-  const visibleProviders = st.providers.filter((p) => !p.is_self);
+  const visibleProviders = st.providers.filter((p) => !p.is_self && !p.is_canned);
   const modelCount = st.selected_models.length;
   const provCount = visibleProviders.length;
   const summary = modelCount
@@ -1819,7 +1924,7 @@ function wireRouteModal() {
 async function renderReview() {
   const st = S.state;
   const el = document.getElementById("pane-review");
-  const visible = st.providers.filter((p) => !p.is_self);
+  const visible = st.providers.filter((p) => !p.is_self && !p.is_canned);
   // Kubernetes: restarts are automatic on save (Reloader); the button
   // would be a no-op that only shows an explanation, so show a hint instead.
   const k8s = S.status && S.status.platform === "kubernetes";
@@ -1843,6 +1948,7 @@ async function renderReview() {
       <h2 class="section">Providers (${visible.length})</h2>
       ${provLines.map((l) => `<p class="help" style="margin:2px 0">${l}</p>`).join("")}
       ${st.providers.some((p) => p.is_self) ? `<p class="help">[self] synthetic provider for route chaining (${st.providers.find((p) => p.is_self).selected_models.length} route(s))</p>` : ""}
+      ${(st.canned || []).length ? `<p class="help">[switchyard_canned] synthetic provider serving ${st.canned.length} canned response(s) from the configurator - ${(st.canned || []).map((c) => escapeHtml(c.model_id)).join(", ")}</p>` : ""}
       <p class="sub" style="margin-top:10px">Selected models: <b>${st.selected_models.length}</b></p>
     </div>
     <div class="card">
@@ -2080,6 +2186,7 @@ document.addEventListener("keydown", (e) => {
     });
   wireProviderModal();
   wireDecisionModals();
+  wireCannedModals();
   wireRouteModal();
   wireModelModal();
   load();

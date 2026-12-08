@@ -5,7 +5,9 @@ from __future__ import annotations
 import datetime
 from pathlib import Path
 
+from .canned import save_canned_responses
 from .constants import (
+    CANNED_META_DRAFT,
     ENV_DRAFT,
     MAX_BACKUPS,
     PROVIDER_META_DRAFT,
@@ -54,6 +56,7 @@ def write_draft(state: ConfigState) -> bool:
         ROUTES_DRAFT.write_text(generate_toml(state))
         ENV_DRAFT.write_text(update_env_file(state.providers, state.decision_clients))
         save_provider_meta(state.providers, PROVIDER_META_DRAFT)
+        save_canned_responses(getattr(state, "canned", []), CANNED_META_DRAFT)
         return True
     except OSError:
         return False
@@ -64,3 +67,4 @@ def clear_draft() -> None:
     ROUTES_DRAFT.unlink(missing_ok=True)
     ENV_DRAFT.unlink(missing_ok=True)
     PROVIDER_META_DRAFT.unlink(missing_ok=True)
+    CANNED_META_DRAFT.unlink(missing_ok=True)
