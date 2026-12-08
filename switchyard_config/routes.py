@@ -632,6 +632,37 @@ def parse_routes_text(
             route.policy_type = str(pol.get("type", "target_selector"))
             route.policy_selector = str(pol.get("selector", ""))
 
+        # custom mode (v0.4+ server schema): the judge and routing groups
+        # live in [routes.<name>.models]. Group names are the selector's
+        # vocabulary; we emit them as model ids, and read the group's first
+        # entry as the group's model (later entries stay upstream fallbacks
+        # the UI does not edit). A hand-written group name that is not a
+        # model id survives only as that first model's label on next save.
+        if internal_type == "llm_classifier_custom" and isinstance(rcfg.get("models"), dict):
+            mtbl = rcfg["models"]
+            judge_list = mtbl.get("judge")
+            if isinstance(judge_list, list) and judge_list:
+                jref = _resolve_target(str(judge_list[0]), target_to_model)
+                if jref:
+                    route.classifier_target = jref
+                    _ensure_model_in_providers(jref, providers)
+            group_models: list[str] = []
+            group_first: dict[str, str] = {}
+            for gname, gvals in mtbl.items():
+                if gname in ("judge", "any") or not isinstance(gvals, list) or not gvals:
+                    continue
+                gref = _resolve_target(str(gvals[0]), target_to_model)
+                if not gref:
+                    continue
+                _ensure_model_in_providers(gref, providers)
+                group_models.append(gref)
+                group_first[str(gname)] = gref
+            if group_models:
+                route.targets = group_models
+                dname = str(rcfg.get("default_target", ""))
+                if dname in group_first:
+                    route.default_target = group_first[dname]
+
         # capability: top-level recent_turn_window (escalation reads it from
         # the escalation block below).
         if internal_type == "llm_classifier_capability" and "recent_turn_window" in rcfg:
@@ -1280,12 +1311,34 @@ def generate_toml(s: ConfigState) -> str:
                 r["escalation"] = {"confirmations": confirmations, "recent_turn_window": window, "window_message_chars": msg_chars}
 
             elif route.type == "llm_classifier_custom":
-                if route.classifier_target:
-                    r["classifier_target"] = tn(route.classifier_target)
-                if len(route.targets) >= 2:
-                    r["targets"] = [tn(m) for m in route.targets]
+                # Server schema (v0.4+): custom mode has no top-level
+                # classifier_target/targets. The judge and every routing
+                # group live in [routes.<name>.models]; the target_selector
+                # policy reads a GROUP NAME from the verdict, so group names
+                # are the served model ids (stable across saves, unlike the
+                # regenerated target_N table names, and exactly what the
+                # response_schema enum should list).
+                def _group_name(m: str) -> str:
+                    _p, sep, model = m.partition(REF_SEP)
+                    return model if sep else m
+
+                models_tbl: dict[str, object] = {}
+                judge = tn(route.classifier_target)
+                if judge:
+                    models_tbl["judge"] = [judge]
+                seen_groups: set[str] = set()
+                for m in route.targets:
+                    name = _group_name(m)
+                    if not name or name in seen_groups:
+                        continue
+                    seen_groups.add(name)
+                    models_tbl[name] = [tn(m)]
+                if route.targets:
+                    models_tbl["any"] = [tn(m) for m in route.targets]
+                if models_tbl:
+                    r["models"] = models_tbl
                 if route.default_target:
-                    r["default_target"] = tn(route.default_target)
+                    r["default_target"] = _group_name(route.default_target)
                 if route.prompt.strip():
                     r["prompt"] = route.prompt
                 if route.response_schema.strip():
@@ -1298,6 +1351,8 @@ def generate_toml(s: ConfigState) -> str:
                     r["max_output_tokens"] = int(route.max_output_tokens)
                 if route.policy_selector.strip():
                     r["policy"] = {"type": route.policy_type or "target_selector", "selector": route.policy_selector}
+                if r.get("mode") != "custom":
+                    r["mode"] = "custom"
 
             elif route.type == "stage_router":
                 if route.capable_target:

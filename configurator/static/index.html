@@ -364,7 +364,7 @@
 
         <!-- llm_classifier_custom -->
         <div id="sec-llm_classifier_custom" class="sec hidden">
-          <p class="help">The judge returns JSON matching your schema; a policy reads a selector from the verdict to pick one of the targets.</p>
+          <p class="help">The judge returns JSON matching your schema; a policy reads a selector from the verdict to pick one of the targets. Each routing target becomes a model group named by its model id - the selector's value must be one of those ids (list them in the schema's enum).</p>
           <label>Classifier (judge)</label><div id="r-cust-classifier"></div>
           <label>Routing targets (select 2+)</label>
           <div id="r-cust-targets" class="checklist"></div>

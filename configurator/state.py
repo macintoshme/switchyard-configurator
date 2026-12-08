@@ -980,6 +980,32 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
             return "Custom classifier requires a policy selector (e.g. /decision/target)"
         if not r.default_target:
             return "Custom classifier requires a default_target"
+        # Emitted form uses one model GROUP per target, named by the model
+        # id (the policy selector's vocabulary). "judge"/"any" are TOML
+        # keys of that table, and duplicate ids would collide as names.
+        group_names: list[str] = []
+        for m in r.targets:
+            mid = parse_ref(m)[1] if parse_ref(m) else m
+            if mid in ("judge", "any"):
+                return (
+                    f"Model ID '{mid}' cannot anchor a custom classifier "
+                    "group: 'judge' and 'any' are reserved"
+                )
+            if mid in group_names:
+                return (
+                    f"Custom classifier targets must have distinct model "
+                    f"IDs ('{mid}' is served by more than one target)"
+                )
+            group_names.append(mid)
+        default_mid = (
+            parse_ref(r.default_target)[1] if parse_ref(r.default_target)
+            else r.default_target
+        )
+        if default_mid not in group_names:
+            return (
+                f"Default target '{r.default_target}' must be one of the "
+                "routing targets (it selects the group to fall back to)"
+            )
 
     # ---- stage_router ----
     if r.type == "stage_router" and (
