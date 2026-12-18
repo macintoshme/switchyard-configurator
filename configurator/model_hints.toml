@@ -4,21 +4,75 @@
 # searched against model ids (first match wins, so keep specific entries
 # above generic ones), `description` is shown next to matching models, and
 # `suggest` holds extra_body defaults offered as one-click suggestions
-# (capability flags here, but any request-body param is allowed). An
-# optional `[[hint.tunable]]` array declares first-class selects for
-# nested provider params (name, label, dot path into extra_body, allowed
-# values, default, help).
+# (capability flags here, but any request-body param is allowed). The
+# Images/Tools/Reasoning-effort flags are additionally mirrored onto the
+# model's passthrough route as the keys the switchyard server enforces
+# (vision, tool_calling, reasoning_levels). An optional `[[hint.tunable]]`
+# array declares first-class selects for nested provider params (name,
+# label, dot path into extra_body, allowed values, default, help).
 #
 # This file ships inside the configurator image. To change it without
 # rebuilding, set `modelHints` in the chart's values.yaml (mounted over
 # this file via the MODEL_HINTS_FILE env var).
+#
+# Family notes below are from live probes against the LAN backends
+# (2026-12-18) cross-checked with the model cards - not guesses.
 
-# Qwen3.8 — verified locally against Qwen3.8-27B-FP8 on vLLM: accepts
-# image input alongside text and handles tool calls.
+# Qwen4 (e.g. qwen4-35b-a3b) - verified on vLLM/llama-swap: image input,
+# tool calls, parallel tool calls, JSON mode. reasoning_effort accepts
+# low / high / xhigh / minimal / none; `medium` and `max` are rejected by
+# the chat template (HTTP 400) - the opposite of the Qwen3.8 family.
 [[hint]]
-pattern = '(?i)qwen3[._-]?8'
-description = "Qwen3.8 family - multimodal (image) input and tool calling (verified on Qwen3.8-27B-FP8 / vLLM)"
-suggest = { supports_images = true, supports_tools = true }
+pattern = '(?i)qwen[._-]?4'
+description = "Qwen4 family - image input, tools, parallel tool calls (verified). reasoning_effort: low/high/xhigh/minimal/none; 'medium' and 'max' are rejected (HTTP 400)."
+suggest = { supports_images = true, supports_tools = true, supports_reasoning_effort = true, supports_parallel_tool_calls = true }
+
+# Qwen3.8 - verified locally against Qwen3.8-27B / flash-next on vLLM:
+# accepts image input alongside text, tool calls (parallel too), JSON mode.
+# reasoning_effort accepts low / medium / xhigh / minimal / none; `high`
+# and `max` are rejected (HTTP 400) - the opposite of the Qwen4 family.
+# qwenflashany is the llama-swap alias serving the same template.
+[[hint]]
+pattern = '(?i)qwen3[._-]?8|qwenflashany'
+description = "Qwen3.8 family - multimodal (image) input, tools + parallel tool calls (verified). reasoning_effort: low/medium/xhigh/minimal/none; 'high' and 'max' are rejected (HTTP 400)."
+suggest = { supports_images = true, supports_tools = true, supports_reasoning_effort = true, supports_parallel_tool_calls = true }
+
+# DeepSeek V4.x (DeepSeek-V4.1-Flash, dsv4*) - verified on the ARC vLLM
+# cluster: genuinely multimodal (image), tool calls with parallel fan-out,
+# JSON mode. reasoning_effort accepts low / high / xhigh / max / none and
+# numeric 1-100 directly upstream (a route that advertises a named-level
+# list rejects numerics at the gateway); `medium` is rejected (HTTP 400).
+[[hint]]
+pattern = '(?i)deepseek[._-]?v4|dsv4'
+description = "DeepSeek V4 family - multimodal (image) + tools + parallel tool calls (verified). reasoning_effort: low/high/xhigh/max/none (and numeric 1-100 direct); 'medium' is rejected."
+suggest = { supports_images = true, supports_tools = true, supports_reasoning_effort = true, supports_parallel_tool_calls = true }
+
+# GLM 5.x flagship (GLM-5.3) - verified on ARC: TEXT ONLY, image content
+# is rejected (HTTP 400 unsupported multimodal content). Tools incl.
+# parallel calls, JSON mode. Thinking is always on; reasoning_effort
+# accepts low / high / max (default max); `none` is accepted but does not
+# turn thinking off.
+[[hint]]
+pattern = '(?i)glm[._-]?5'
+description = "GLM 5.x - text-only (images rejected), tools + parallel tool calls (verified). reasoning_effort: low/high/max (thinking always on)."
+suggest = { supports_images = false, supports_tools = true, supports_reasoning_effort = true, supports_parallel_tool_calls = true }
+
+# gpt-oss (openai/gpt-oss harmony models) - verified on ARC: TEXT ONLY
+# (accepts image blocks but says it cannot view them), tools; parallel
+# fan-out not observed (single call per turn). reasoning_effort accepts
+# low / medium / high; `none` is rejected (HTTP 400, harmony always
+# reasons). JSON mode fine; serve with tool_choice=auto.
+[[hint]]
+pattern = '(?i)gpt[._-]?oss'
+description = "gpt-oss - text-only (no vision), tools (verified). reasoning_effort: low/medium/high; 'none' is rejected. Use tool_choice=auto."
+suggest = { supports_images = false, supports_tools = true, supports_reasoning_effort = true }
+
+# Embedding encoders are not chat models: they answer /embeddings only,
+# which the switchyard server does not proxy (no /v1/embeddings endpoint) -
+# callers must dial the backend directly.
+[[hint]]
+pattern = '(?i)(^|[-/.])embed'
+description = "Embedding encoder - not a chat model; /embeddings works only against the backend directly (switchyard has no embeddings endpoint)."
 
 # Gemma 4 served by the Gemini API (OpenAI-compatible endpoint). Its
 # thinking is inlined into `content` as <thought>...</thought> tags (there
@@ -46,7 +100,8 @@ suggest = { extra_body = { google = { thinking_config = { thinking_level = "mini
   help = "minimal = no thinking (clean answer); high = thinking on (<thought> tags inline in the answer)"
 
 # Common vision-language naming: *-VL, vision, LLaVA, Pixtral, and the
-# multimodal flagship families from the major hosted APIs.
+# multimodal flagship families from the major hosted APIs. Keep last:
+# verified family hints above must win.
 [[hint]]
 pattern = '(?i)(^|[-/.])vl[-0-9.]|vision|llava|pixtral|gemini-[0-9]|gpt-4o|gpt-4\.1|gpt-5|claude-[0-9]'
 description = "Common vision/multimodal model families."
