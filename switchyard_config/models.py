@@ -361,6 +361,11 @@ class Provider:
     available_models: list[str] = field(default_factory=list)
     selected_models: list[str] = field(default_factory=list)
     max_retries: int = 2  # upstream transport retry count
+    # Emit ``forward_auth = true`` on this [llm_clients.*] table: the server
+    # forwards the caller's own headers (Authorization, user-agent, ...) to
+    # this endpoint instead of only x-request-id. Mutually exclusive with
+    # api_key_env (the caller supplies credentials, not the deployment).
+    forward_auth: bool = False
     # Per-model context lengths detected from the provider endpoint
     # (model id -> tokens). In-memory cache only: refreshed by
     # fetch_model_contexts, never persisted to routes.toml. Detected values

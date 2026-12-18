@@ -208,7 +208,9 @@ _KNOWN_TOP_KEYS = frozenset({
     "schema_version", "llm_clients", "targets", "routes",
     "decision_clients", "decision_targets",
 })
-_KNOWN_CLIENT_KEYS = frozenset({"base_url", "api_key_env", "max_retries"})
+_KNOWN_CLIENT_KEYS = frozenset(
+    {"base_url", "api_key_env", "max_retries", "forward_auth"}
+)
 _KNOWN_TARGET_KEYS = frozenset({"id", "llm_client", "extra_body"})
 _KNOWN_ROUTE_KEYS = frozenset({
     "id", "type", "mode", "context_window", "target", "targets", "weights",
@@ -449,6 +451,7 @@ def parse_routes_text(
             endpoint=client_cfg.get("base_url", ""),
             api_key_env=client_cfg.get("api_key_env", ""),
             max_retries=client_cfg.get("max_retries", 2),
+            forward_auth=bool(client_cfg.get("forward_auth", False)),
             extra={k: v for k, v in client_cfg.items() if k not in _KNOWN_CLIENT_KEYS},
         )
         providers.append(provider)
@@ -1088,6 +1091,10 @@ def generate_toml(s: ConfigState) -> str:
         entry["max_retries"] = provider.max_retries
         if provider.api_key_env:
             entry["api_key_env"] = provider.api_key_env
+        # Omitted when false: matches hand-written configs and the server
+        # default, keeping generated TOML noise-free.
+        if provider.forward_auth:
+            entry["forward_auth"] = True
         clients[provider.name] = entry
     if clients:
         doc["llm_clients"] = clients

@@ -267,7 +267,7 @@ function renderProviders() {
     for (const p of st.providers) {
       if (p.is_self || p.is_canned) continue;
       html += `<tr>
-        <td><b>${escapeHtml(p.display_label)}</b> <span class="tag">${escapeHtml(p.name)}</span></td>
+        <td><b>${escapeHtml(p.display_label)}</b> <span class="tag">${escapeHtml(p.name)}</span>${p.forward_auth ? ' <span class="tag" title="Caller headers (Authorization, user-agent) are forwarded to this endpoint">forward_auth</span>' : ""}</td>
         <td class="mono">${escapeHtml(p.endpoint)}</td>
         <td><span class="tag ok">${p.selected_models.length} selected</span></td>
         <td style="text-align:right">
@@ -648,6 +648,7 @@ function openProviderModal(provider, index) {
   document.getElementById("p-endpoint").value = p ? p.endpoint : "";
   document.getElementById("p-apikey").value = p ? p.api_key : "";
   document.getElementById("p-retries").value = p ? p.max_retries : 2;
+  document.getElementById("p-forward-auth").checked = p ? !!p.forward_auth : false;
   PROV.existingEnvVar = p ? p.api_key_env : "";
   const status = document.getElementById("p-probe-status");
   status.textContent = ""; status.className = "probe-status";
@@ -691,6 +692,7 @@ function providerPayload() {
     api_key: document.getElementById("p-apikey").value.trim(),
     api_key_env: providerEnvVar(),
     max_retries: parseInt(document.getElementById("p-retries").value, 10) || 0,
+    forward_auth: document.getElementById("p-forward-auth").checked,
     available_models: PROV.available,
     selected_models: PROV.selected,
   };
@@ -1958,7 +1960,7 @@ async function renderReview() {
   // would be a no-op that only shows an explanation, so show a hint instead.
   const k8s = S.status && S.status.platform === "kubernetes";
   let provLines = visible.map((p) =>
-    `${escapeHtml(p.display_label)} [${escapeHtml(p.name)}] ${escapeHtml(p.endpoint)} - key: ${p.api_key ? "****(set)" : "(not set)"} - ${p.selected_models.length} models`);
+    `${escapeHtml(p.display_label)} [${escapeHtml(p.name)}] ${escapeHtml(p.endpoint)} - key: ${p.api_key ? "****(set)" : "(not set)"}${p.forward_auth ? " - forward_auth" : ""} - ${p.selected_models.length} models`);
   if (!provLines.length) provLines = ["(none)"];
   const custom = st.custom_route_indices.map((i) => ({ idx: i, r: st.routes[i] }));
   let routeRows = custom.map(({ idx, r }) => {

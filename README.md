@@ -136,6 +136,8 @@ Alternatively, pre-provision tokens out of band and wire them via the chart's `p
 
 Both mechanisms inject provider tokens as environment variables (`secretKeyRef` or the UI-managed Secret via `envFrom`); nothing is written to the `ConfigMap` or any file.
 
+A provider can instead forward the *caller's* own headers upstream (Authorization, `User-Agent`, ...) via the **forward_auth** checkbox in the provider editor. The server rejects combining it with an API key, and the configurator validates the same rule.
+
 ## Metrics
 
 Switchyard exposes a set of Prometheus metrics (request/error counters, latency histograms, token counters, routing-overhead and run-duration histograms). When the chart's `ServiceMonitor` is enabled, Prometheus scrapes them automatically, and with `grafanaDashboard.enabled=true` the shipped Grafana dashboard visualises:

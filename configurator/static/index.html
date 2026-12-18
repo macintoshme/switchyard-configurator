@@ -77,6 +77,10 @@
         <label>Max retries
           <input id="p-retries" type="number" min="0" value="2" />
         </label>
+        <div class="bool-row">
+          <input type="checkbox" id="p-forward-auth" />
+          <label for="p-forward-auth">forward_auth (forward the caller's own headers upstream — Authorization, user-agent — instead of only x-request-id; incompatible with an API key)</label>
+        </div>
 
         <div class="probe-row">
           <button class="btn" id="p-probe">Test &amp; Fetch Models</button>

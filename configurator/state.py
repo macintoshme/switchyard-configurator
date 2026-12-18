@@ -170,6 +170,7 @@ def provider_to_dict(p: Provider) -> dict:
         "api_key_env": p.api_key_env,
         "api_key": p.api_key,
         "max_retries": p.max_retries,
+        "forward_auth": bool(p.forward_auth),
         "available_models": list(p.available_models),
         "selected_models": list(p.selected_models),
         "model_context": dict(p.model_context),
@@ -286,6 +287,11 @@ def _int(value: object, default: int) -> int:
         return default
 
 
+def _bool(value: object, default: bool = False) -> bool:
+    # UI payloads carry real JSON booleans; anything else keeps the default.
+    return value if isinstance(value, bool) else default
+
+
 def provider_from_dict(d: dict) -> Provider:
     return Provider(
         name=_str(d.get("name")),
@@ -294,6 +300,7 @@ def provider_from_dict(d: dict) -> Provider:
         api_key_env=_str(d.get("api_key_env")),
         api_key=_str(d.get("api_key")),
         max_retries=_int(d.get("max_retries"), 2),
+        forward_auth=_bool(d.get("forward_auth")),
         available_models=_str_list(d.get("available_models")),
         selected_models=_str_list(d.get("selected_models")),
     )
@@ -472,6 +479,12 @@ def validate_provider(p: Provider, state: ConfigState, editing_idx: int = -1) ->
         return err
     if err := _run_validator(validate_env_var_name, p.api_key_env, "Provider env var"):
         return err
+    if p.forward_auth and p.api_key_env:
+        return (
+            "forward_auth sends the caller's own credentials upstream, so the "
+            "server rejects pairing it with an API key - clear the API key or "
+            "untick forward_auth"
+        )
     if p.max_retries < 0:
         return f"Max retries must be >= 0 (got {p.max_retries})"
     for m in p.selected_models:
