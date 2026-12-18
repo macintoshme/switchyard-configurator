@@ -209,7 +209,7 @@ _KNOWN_TOP_KEYS = frozenset({
     "decision_clients", "decision_targets",
 })
 _KNOWN_CLIENT_KEYS = frozenset(
-    {"base_url", "api_key_env", "max_retries", "forward_auth"}
+    {"base_url", "api_key_env", "max_retries", "forward_auth", "format"}
 )
 _KNOWN_TARGET_KEYS = frozenset({"id", "llm_client", "extra_body"})
 _KNOWN_ROUTE_KEYS = frozenset({
@@ -284,6 +284,44 @@ def _handoff_source_block(rcfg: dict, internal_type: str) -> dict | None:
     return hb if isinstance(hb, dict) else None
 
 
+# Notes from load-time config migrations (see _migrate_legacy_cache_key).
+# The configurator drains these after each config load and shows them in
+# the UI, so the one-time renames are visible instead of silent.
+MIGRATION_NOTES: list[str] = []
+
+
+def drain_migration_notes() -> list[str]:
+    """Return and clear the notes collected by load-time migrations."""
+    notes = list(MIGRATION_NOTES)
+    MIGRATION_NOTES.clear()
+    return notes
+
+
+def _migrate_legacy_cache_key(container: dict, where: str) -> None:
+    """Rename max_switch_cost_overhead to max_cache_penalty in *container*.
+
+    Upstream renamed the stage route's switch-cost key when the cache-aware
+    check shipped (Switchyard v0.5). The old name existed on upstream main
+    for a few days and shipped in no release, but a config built from main
+    in that window must not be re-emitted with a key the new server
+    rejects (the route config denies unknown fields).
+    """
+    if "max_switch_cost_overhead" not in container:
+        return
+    value = container.pop("max_switch_cost_overhead")
+    if "max_cache_penalty" in container:
+        MIGRATION_NOTES.append(
+            f"{where}: dropped max_switch_cost_overhead "
+            "(max_cache_penalty was already set)"
+        )
+    else:
+        container["max_cache_penalty"] = value
+        MIGRATION_NOTES.append(
+            f"{where}: renamed max_switch_cost_overhead to "
+            "max_cache_penalty (key renamed upstream in Switchyard v0.5)"
+        )
+
+
 def _route_extras(rcfg: dict, internal_type: str) -> dict:
     """Keys of a raw route table that the loader does not consume.
 
@@ -325,9 +363,10 @@ def _map_target_ref_values(obj: object, visit) -> object:
     """Copy *obj*, running ``visit(value)`` over target-reference strings.
 
     A value is treated as a target reference when it is a string under a
-    ``target``/``*_target`` key, or a string inside a dict-valued
-    ``targets`` table (the VGR-style ``targets = { efficient = ...,
-    capable = ... }`` shape). Everything else — prompts, numbers, mode
+    ``target``/``*_target`` key, a string inside a dict-valued ``targets``
+    table (the VGR-style ``targets = { efficient = ..., capable = ... }``
+    shape), or a string inside a list-valued ``targets`` key (a target pool's
+    ``targets = [...]`` array). Everything else — prompts, numbers, mode
     strings — is copied untouched.
     """
     if isinstance(obj, dict):
@@ -340,6 +379,11 @@ def _map_target_ref_values(obj: object, visit) -> object:
                     kk: (visit(vv) if isinstance(vv, str) else _map_target_ref_values(vv, visit))
                     for kk, vv in v.items()
                 }
+            elif k == "targets" and isinstance(v, list):
+                out[k] = [
+                    visit(x) if isinstance(x, str) else _map_target_ref_values(x, visit)
+                    for x in v
+                ]
             else:
                 out[k] = _map_target_ref_values(v, visit)
         return out
@@ -452,6 +496,7 @@ def parse_routes_text(
             api_key_env=client_cfg.get("api_key_env", ""),
             max_retries=client_cfg.get("max_retries", 2),
             forward_auth=bool(client_cfg.get("forward_auth", False)),
+            format=str(client_cfg.get("format", "openai_chat")),
             extra={k: v for k, v in client_cfg.items() if k not in _KNOWN_CLIENT_KEYS},
         )
         providers.append(provider)
@@ -833,6 +878,12 @@ def parse_routes_text(
             if m not in decision_names:
                 _ensure_model_in_providers(m, providers)
 
+        # One-time renames must happen before the extras snapshot below so
+        # the legacy key never rides into route.extra / stage_extra.
+        _migrate_legacy_cache_key(rcfg, f"route '{rname}'")
+        if isinstance(rcfg.get("stage"), dict):
+            _migrate_legacy_cache_key(rcfg["stage"], f"route '{rname}' stage table")
+
         # Round-trip extras: everything the loader above did not consume.
         # Target-name references inside these payloads are resolved to model
         # refs now (target numbering is regenerated on save) and re-numbered
@@ -1083,10 +1134,8 @@ def generate_toml(s: ConfigState) -> str:
     clients: dict[str, dict] = {}
     for provider in s.providers:
         # Preserved unknown keys go first; the modeled fields always win.
-        # ``format`` rides in extras (e.g. a hand-set "anthropic") since the
-        # UI does not model it — hence setdefault, not assignment.
         entry: dict[str, object] = dict(provider.extra)
-        entry.setdefault("format", "openai_chat")
+        entry["format"] = provider.format or "openai_chat"
         entry["base_url"] = provider.endpoint
         entry["max_retries"] = provider.max_retries
         if provider.api_key_env:

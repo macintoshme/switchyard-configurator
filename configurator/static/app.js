@@ -212,6 +212,8 @@ function renderOverview() {
   if (st.draft_recovered) notes.push("<strong>Recovered unsaved changes</strong> from a previous session - save them on the Review screen to commit.");
   if (st.load_errors && st.load_errors.length)
     notes.push(`<strong>Config parse error:</strong> ${escapeHtml(st.load_errors.join("; "))}. Starting with an empty config is not applied - resolve the file or it will be overwritten on save.`);
+  if (st.load_notes && st.load_notes.length)
+    notes.push(`<strong>Config updated on load:</strong> ${escapeHtml(st.load_notes.join("; "))}. Save on the Review screen to write the updated config.`);
   if (st.broken_route_indices && st.broken_route_indices.length) {
     const names = st.broken_route_indices.map((i) => escapeHtml(st.routes[i].name)).join(", ");
     notes.push(`<strong>${st.broken_route_indices.length} route(s) reference missing models:</strong> ${names}. Edit them before saving.`);
@@ -267,7 +269,7 @@ function renderProviders() {
     for (const p of st.providers) {
       if (p.is_self || p.is_canned) continue;
       html += `<tr>
-        <td><b>${escapeHtml(p.display_label)}</b> <span class="tag">${escapeHtml(p.name)}</span>${p.forward_auth ? ' <span class="tag" title="Caller headers (Authorization, user-agent) are forwarded to this endpoint">forward_auth</span>' : ""}</td>
+        <td><b>${escapeHtml(p.display_label)}</b> <span class="tag">${escapeHtml(p.name)}</span>${p.format && p.format !== "openai_chat" ? ` <span class="tag" title="Wire protocol">${escapeHtml(p.format)}</span>` : ""}${p.forward_auth ? ' <span class="tag" title="Caller headers (Authorization, user-agent) are forwarded to this endpoint">forward_auth</span>' : ""}</td>
         <td class="mono">${escapeHtml(p.endpoint)}</td>
         <td><span class="tag ok">${p.selected_models.length} selected</span></td>
         <td style="text-align:right">
@@ -648,6 +650,8 @@ function openProviderModal(provider, index) {
   document.getElementById("p-endpoint").value = p ? p.endpoint : "";
   document.getElementById("p-apikey").value = p ? p.api_key : "";
   document.getElementById("p-retries").value = p ? p.max_retries : 2;
+  document.getElementById("p-format").value = p && p.format ? p.format : "openai_chat";
+  updateFormatHint();
   document.getElementById("p-forward-auth").checked = p ? !!p.forward_auth : false;
   PROV.existingEnvVar = p ? p.api_key_env : "";
   const status = document.getElementById("p-probe-status");
@@ -692,13 +696,25 @@ function providerPayload() {
     api_key: document.getElementById("p-apikey").value.trim(),
     api_key_env: providerEnvVar(),
     max_retries: parseInt(document.getElementById("p-retries").value, 10) || 0,
+    format: document.getElementById("p-format").value || "openai_chat",
     forward_auth: document.getElementById("p-forward-auth").checked,
     available_models: PROV.available,
     selected_models: PROV.selected,
   };
 }
 
+function updateFormatHint() {
+  const hint = document.getElementById("p-format-help");
+  if (!hint) return;
+  const fmt = document.getElementById("p-format").value;
+  hint.textContent = fmt === "amazon_converse"
+    ? "Amazon Bedrock Converse requires Switchyard >= v0.5: a v0.4 server rejects this format and will not start."
+    : "Wire protocol spoken by this endpoint (the [llm_clients.<name>] \"format\" key).";
+  hint.classList.toggle("err", fmt === "amazon_converse");
+}
+
 function wireProviderModal() {
+  document.getElementById("p-format").addEventListener("change", updateFormatHint);
   document.getElementById("p-name").addEventListener("input", updateEnvVarHint);
   document.getElementById("p-apikey").addEventListener("input", updateEnvVarHint);
   document.getElementById("p-probe").onclick = () =>

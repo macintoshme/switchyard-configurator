@@ -361,6 +361,10 @@ class Provider:
     available_models: list[str] = field(default_factory=list)
     selected_models: list[str] = field(default_factory=list)
     max_retries: int = 2  # upstream transport retry count
+    # Wire protocol of this endpoint (one of LLM_CLIENT_FORMATS), emitted as
+    # the [llm_clients.*] "format" key. Values outside the known list ride
+    # through unchanged so hand-set formats survive round-trips.
+    format: str = "openai_chat"
     # Emit ``forward_auth = true`` on this [llm_clients.*] table: the server
     # forwards the caller's own headers (Authorization, user-agent, ...) to
     # this endpoint instead of only x-request-id. Mutually exclusive with
@@ -376,6 +380,18 @@ class Provider:
     # at load time and re-emitted verbatim; modeled keys win on merge.
     extra: dict = field(default_factory=dict)
 
+
+# Wire protocols accepted by the server's [llm_clients.*] "format" key
+# (crates/switchyard-runner/src/config.rs, ClientFormat). amazon_converse
+# (Amazon Bedrock Converse) was added after v0.4.0: a v0.4 server rejects
+# it, so the UI flags it as requiring Switchyard >= v0.5.
+LLM_CLIENT_FORMATS: list[str] = [
+    "openai_chat",
+    "openai_responses",
+    "anthropic_messages",
+    "amazon_converse",
+]
+FORMATS_REQUIRING_V05: list[str] = ["amazon_converse"]
 
 # Decision model protocols accepted by the v0.4.0 server ([decision_clients]
 # "format" key). See upstream docs/protocols/decisions.md.

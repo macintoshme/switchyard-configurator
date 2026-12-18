@@ -37,6 +37,7 @@ from switchyard_config.files import clear_draft, rotate_backups, write_draft
 from switchyard_config.models import (
     CANNED_FINISH_REASONS,
     DECISION_FORMATS,
+    LLM_CLIENT_FORMATS,
     ROUTE_EXTRA_FIELDS,
     ROUTE_TYPE_KEYS,
     ROUTE_TYPES,
@@ -61,6 +62,7 @@ from switchyard_config.providers import (
 )
 from switchyard_config.routes import (
     canned_auth_enabled,
+    drain_migration_notes,
     ensure_passthrough_routes,
     find_route_cycles,
     generate_toml,
@@ -170,6 +172,7 @@ def provider_to_dict(p: Provider) -> dict:
         "api_key_env": p.api_key_env,
         "api_key": p.api_key,
         "max_retries": p.max_retries,
+        "format": p.format or "openai_chat",
         "forward_auth": bool(p.forward_auth),
         "available_models": list(p.available_models),
         "selected_models": list(p.selected_models),
@@ -300,6 +303,7 @@ def provider_from_dict(d: dict) -> Provider:
         api_key_env=_str(d.get("api_key_env")),
         api_key=_str(d.get("api_key")),
         max_retries=_int(d.get("max_retries"), 2),
+        format=_str(d.get("format")) or "openai_chat",
         forward_auth=_bool(d.get("forward_auth")),
         available_models=_str_list(d.get("available_models")),
         selected_models=_str_list(d.get("selected_models")),
@@ -484,6 +488,11 @@ def validate_provider(p: Provider, state: ConfigState, editing_idx: int = -1) ->
             "forward_auth sends the caller's own credentials upstream, so the "
             "server rejects pairing it with an API key - clear the API key or "
             "untick forward_auth"
+        )
+    if p.format not in LLM_CLIENT_FORMATS:
+        return (
+            f"Provider protocol must be one of {', '.join(LLM_CLIENT_FORMATS)} "
+            f"(got '{p.format}')"
         )
     if p.max_retries < 0:
         return f"Max retries must be >= 0 (got {p.max_retries})"
@@ -1167,6 +1176,7 @@ class ConfigManager:
         self._lock = threading.Lock()
         self.state = ConfigState()
         self.load_errors: list[str] = []
+        self.load_notes: list[str] = []
         self.draft_recovered = False
         # Last *saved* canned list (deep copy): the canned endpoint serves
         # this, not the working state, so unsaved edits never answer live
@@ -1270,6 +1280,9 @@ class ConfigManager:
         self.load_errors = list(
             dict.fromkeys(msg for msg in (routes_err, draft_err) if msg)
         )
+        # Load-time config migrations (e.g. renamed stage keys) happened in
+        # the TOML parsers above; surface them once in the UI.
+        self.load_notes = list(dict.fromkeys(drain_migration_notes()))
 
         # Apply provider display names from the sidecar metadata. Draft
         # metadata wins when a draft was recovered; otherwise the live
@@ -1352,6 +1365,7 @@ class ConfigManager:
             "cycles": find_route_cycles(s),
             "draft_recovered": self.draft_recovered,
             "load_errors": list(self.load_errors),
+            "load_notes": list(self.load_notes),
             "has_unsaved_changes": self.has_unsaved_changes(),
             "files": self._file_refs(),
         }

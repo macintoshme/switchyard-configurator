@@ -77,6 +77,15 @@
         <label>Max retries
           <input id="p-retries" type="number" min="0" value="2" />
         </label>
+        <label>Protocol
+          <select id="p-format">
+            <option value="openai_chat">openai_chat — OpenAI Chat Completions</option>
+            <option value="openai_responses">openai_responses — OpenAI Responses</option>
+            <option value="anthropic_messages">anthropic_messages — Anthropic Messages</option>
+            <option value="amazon_converse">amazon_converse — Amazon Bedrock Converse</option>
+          </select>
+          <span class="help" id="p-format-help">Wire protocol spoken by this endpoint (the [llm_clients.&lt;name&gt;] &quot;format&quot; key).</span>
+        </label>
         <div class="bool-row">
           <input type="checkbox" id="p-forward-auth" />
           <label for="p-forward-auth">forward_auth (forward the caller's own headers upstream — Authorization, user-agent — instead of only x-request-id; incompatible with an API key)</label>
