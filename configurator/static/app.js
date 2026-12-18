@@ -847,11 +847,22 @@ function renderRoutes() {
       for (const t of (st.decision_targets || [])) validRefs.add(t.name);
       const missing = [];
       for (const m of (refsFor(r))) if (!validRefs.has(m)) missing.push(m);
+      // Routes using v0.5-only keys: these need a >= v0.5 server to boot.
+      const v05 = [];
+      if ((r.pool_targets || []).length) v05.push("pool");
+      if (String(r.hold_turns || "") !== "") v05.push(`hold_turns=${r.hold_turns}`);
+      if (r.capable_sticky === "true" || r.efficient_sticky === "true") v05.push("sticky pins");
+      if (r.cache_aware === "true" || String(r.max_cache_penalty || "") !== "") v05.push("cache-aware switching");
+      if (String(r.vgr_verifier_reasoning_tokens || "") !== "") v05.push("verifier_reasoning_tokens");
+      if (r.vgr_turn_judge_single_message === "true") v05.push("turn_judge_single_message");
+      const v05tag = v05.length
+        ? ` <span class="tag v05" title="Requires Switchyard v0.5: ${escapeHtml(v05.join(", "))}">v0.5</span>`
+        : "";
       html += `<tr>
         <td>${escapeHtml(r.name)}</td>
         <td class="mono">${escapeHtml(r.id)}</td>
         <td><span class="tag">${escapeHtml(r.type_label)}</span></td>
-        <td class="mono">${escapeHtml(r.targets_summary)}</td>
+        <td class="mono">${escapeHtml(r.targets_summary)}${v05tag}</td>
         <td>${broken ? `<span class="tag err">missing: ${escapeHtml(missing.join(", "))}</span>` : `<span class="tag ok">OK</span>`}</td>
         <td style="text-align:right">
           <button class="btn small" data-edit-route="${idx}">Edit</button>
@@ -1065,10 +1076,17 @@ function renderModels() {
         : m.detected_context
           ? `<span class="tag warn" title="detected from the provider - open Settings to apply it">${fmtTokens(m.detected_context)} (detected)</span>`
           : `<span class="help">—</span>`;
+      const effParts = [];
+      if (m.reasoning_effort) effParts.push(`effort ${escapeHtml(m.reasoning_effort)}`);
+      if (Object.keys(m.reasoning_effort_map || {}).length) effParts.push("effort map");
+      if (m.reasoning_media) effParts.push("base64 media");
+      const effCol = effParts.length
+        ? ` <span class="tag v05" title="v0.5 reasoning settings: ${effParts.join(", ")}">reasoning</span>`
+        : "";
       return `<tr>
         <td class="mono">${escapeHtml(m.model)}</td>
         <td>${escapeHtml(m.provider_label || m.provider)}</td>
-        <td>${ctxCol}</td>
+        <td>${ctxCol}${effCol}</td>
         <td>${extrasChips(m.extra_body, tunables)}</td>
         <td>${suggestCol}</td>
         <td style="text-align:right"><button class="btn small" data-model-settings="${escapeHtml(m.ref)}">Settings</button></td>
@@ -1128,6 +1146,12 @@ function openModelModal(ref) {
     provider_label: row ? row.provider_label : null,
     context: row ? String(row.context_window || "") : "",
     contextOriginal: row ? String(row.context_window || "") : "",
+    provider_format: row ? (row.provider_format || "openai_chat") : "openai_chat",
+    reasoningEffort: row ? String(row.reasoning_effort || "") : "",
+    reasoningEffortOriginal: row ? String(row.reasoning_effort || "") : "",
+    reasoningEffortMap: row && row.reasoning_effort_map ? row.reasoning_effort_map : null,
+    media: row && row.reasoning_media ? "true" : "false",
+    mediaOriginal: row && row.reasoning_media ? "true" : "false",
     routeCaps: row && row.route_caps ? row.route_caps : null,
     extras: JSON.parse(JSON.stringify((row && row.extra_body) || {})),
   };
@@ -1161,6 +1185,36 @@ function renderModelModal() {
     ctxHelp.innerHTML = `Provider reports <b>${fmtTokens(detected)}</b> tokens. Stored as <code>context_window</code> on the model's passthrough route and advertised as <code>context_length</code> in GET /v1/models; requests are not limited by it.`;
   } else {
     ctxHelp.innerHTML = `Stored as <code>context_window</code> on the model's passthrough route and advertised as <code>context_length</code> in GET /v1/models. Advertise-only - requests are not limited by it.`;
+  }
+
+  // v0.5 reasoning controls. The effort is free-form on OpenAI endpoints;
+  // anthropic_messages / amazon_converse endpoints only accept the locked
+  // levels (the server rejects the others at boot). A hand-authored
+  // reasoning_effort_map is mutually exclusive with the single effort.
+  const effInput = document.getElementById("m-reasoning-effort");
+  const effList = document.getElementById("effort-options");
+  const effHelp = document.getElementById("m-reasoning-help");
+  const mediaBox = document.getElementById("m-reasoning-media");
+  const mapBox = document.getElementById("m-effort-map");
+  const locked = MODEX.provider_format === "anthropic_messages"
+    || MODEX.provider_format === "amazon_converse";
+  const efforts = locked
+    ? ["low", "medium", "high", "xhigh", "max"]
+    : ["none", "minimal", "low", "medium", "high", "xhigh"];
+  effList.innerHTML = efforts.map((e) => `<option value="${e}"></option>`).join("");
+  effInput.value = MODEX.reasoningEffort || "";
+  effInput.disabled = !!MODEX.reasoningEffortMap;
+  mediaBox.checked = MODEX.media === "true";
+  if (MODEX.reasoningEffortMap) {
+    const pairs = Object.entries(MODEX.reasoningEffortMap)
+      .map(([k, v]) => `${escapeHtml(k)} → ${escapeHtml(String(v))}`).join(", ");
+    effHelp.innerHTML = `<span class="tag warn">reasoning_effort_map set</span> the map overrides per requested effort (${pairs}); it cannot coexist with a single override.`;
+    mapBox.innerHTML = `<span class="help">The map was hand-authored in routes.toml; edit it there.</span>`;
+  } else {
+    effHelp.innerHTML = locked
+      ? `Stored as <code>reasoning_effort</code> on this target. <b>${escapeHtml(MODEX.provider_format)}</b> accepts only: ${efforts.join(", ")}.`
+      : `Stored as <code>reasoning_effort</code> on this target; ${escapeHtml(MODEX.provider_format)} endpoints accept any non-empty value (the common levels are suggested).`;
+    mapBox.innerHTML = "";
   }
 
   // Hint box with description, match state, and one-click actions.
@@ -1370,6 +1424,12 @@ function wireModelModal() {
   document.getElementById("m-context-window").oninput = (e) => {
     MODEX.context = e.target.value.trim();
   };
+  document.getElementById("m-reasoning-effort").oninput = (e) => {
+    MODEX.reasoningEffort = e.target.value.trim().toLowerCase();
+  };
+  document.getElementById("m-reasoning-media").onchange = (e) => {
+    MODEX.media = e.target.checked ? "true" : "false";
+  };
   document.getElementById("m-add-extra").onclick = () => {
     const wrap = document.getElementById("m-extras");
     if (wrap.querySelector("p.help")) wrap.innerHTML = "";
@@ -1405,6 +1465,26 @@ function wireModelModal() {
           if (c.notification) msgs.push(c.notification);
         } else {
           toast("Context window not applied", c.error, "warn");
+        }
+      }
+      // v0.5 reasoning effort / media live on the [targets.X] table too,
+      // also a separate call - only when either changed.
+      const effNew = String(MODEX.reasoningEffort || "");
+      const mediaChanged = MODEX.media !== MODEX.mediaOriginal;
+      if (!MODEX.reasoningEffortMap
+          && (effNew !== String(MODEX.reasoningEffortOriginal || "") || mediaChanged)) {
+        const g = await api("/api/models/reasoning", {
+          body: {
+            model: MODEX.ref,
+            reasoning_effort: effNew,
+            media: MODEX.media === "true",
+          },
+        });
+        if (g.ok) {
+          applyState(g);
+          if (g.notification) msgs.push(g.notification);
+        } else {
+          toast("Reasoning settings not applied", g.error, "warn");
         }
       }
       closeModal("model-modal");
@@ -1479,8 +1559,13 @@ function openRouteModal(route, index) {
   setVal("r-stage-picker", v("picker", "efficient_first"));
   setVal("r-stage-confidence", v("confidence_threshold", "0.5"));
   setVal("r-stage-cap-first-threshold", v("capable_first_threshold", ""));
-  setVal("r-stage-capable-hold", v("capable_hold_turns", ""));
-  setVal("r-stage-efficient-hold", v("efficient_hold_turns", ""));
+  setVal("r-stage-hold", v("hold_turns", ""));
+  setCheck("r-stage-capable-sticky", v("capable_sticky", "false"));
+  setCheck("r-stage-efficient-sticky", v("efficient_sticky", "false"));
+  setCheck("r-stage-cache-aware", v("cache_aware", "false"));
+  setVal("r-stage-max-cache", v("max_cache_penalty", ""));
+  renderPoolRows("r-stage-pool-rows", route ? route.pool_targets : [],
+                 splitPositions(route ? route.pool_positions : ""));
   setVal("r-stage-window", v("recent_turn_window", ""));
   setVal("r-stage-cap-prompt", v("capable_system_prompt", ""));
   setVal("r-stage-eff-prompt", v("efficient_system_prompt", ""));
@@ -1517,8 +1602,11 @@ function openRouteModal(route, index) {
   setSelectVal("r-comp-efficient", v("efficient_target", ""));
   setVal("r-comp-confidence", v("confidence_threshold", "0.5"));
   setVal("r-comp-cap-first-threshold", v("capable_first_threshold", ""));
-  setVal("r-comp-capable-hold", v("capable_hold_turns", ""));
-  setVal("r-comp-efficient-hold", v("efficient_hold_turns", ""));
+  setVal("r-comp-hold", v("hold_turns", ""));
+  setCheck("r-comp-capable-sticky", v("capable_sticky", "false"));
+  setCheck("r-comp-efficient-sticky", v("efficient_sticky", "false"));
+  renderPoolRows("r-comp-pool-rows", route ? route.pool_targets : [],
+                 splitPositions(route ? route.pool_positions : ""));
   setVal("r-comp-trigger", v("classify_trigger", "user_turn"));
   setVal("r-comp-dec-cutoff", v("decision_cutoff", ""));
   setVal("r-comp-dec-apply", v("decision_apply_cutoff_to", ""));
@@ -1550,6 +1638,8 @@ function openRouteModal(route, index) {
   setVal("r-vgr-breaker-cooldown", v("vgr_breaker_cooldown_seconds", ""));
   setVal("r-vgr-recovery-tail", v("vgr_confirmed_recovery_min_clean_tail", ""));
   setVal("r-vgr-turn-budget", v("vgr_efficient_turn_budget_seconds", ""));
+  setVal("r-vgr-verifier-tokens", v("vgr_verifier_reasoning_tokens", ""));
+  setCheck("r-vgr-single-message", v("vgr_turn_judge_single_message", "false"));
 
   document.getElementById("r-type-desc").textContent = ROUTE_TYPE_DESCRIPTIONS[ROUTE.type] || "";
   renderRouteType();
@@ -1645,6 +1735,58 @@ function setJudgeSelectVal(id, current) {
   }
   sel.appendChild(group);
   if (isDecision) sel.value = current;
+}
+
+// ---------------------------------------------------------------------------
+// v0.5 target pool editor: ordered rows of (target, optional position).
+// ---------------------------------------------------------------------------
+function addPoolRow(containerId, target, position) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return;
+  const row = document.createElement("div");
+  row.className = "pool-row";
+  const selWrap = document.createElement("div");
+  const opts = modelOptions(target || "");
+  const sel = document.createElement("select");
+  sel.setAttribute("aria-label", "Pool target");
+  sel.innerHTML = opts.options;
+  selWrap.appendChild(sel);
+  const pos = document.createElement("input");
+  pos.type = "number"; pos.step = "0.05"; pos.min = "0"; pos.max = "1";
+  pos.placeholder = "auto"; pos.value = position || "";
+  const del = document.createElement("button");
+  del.type = "button"; del.className = "pool-del"; del.title = "Remove tier";
+  del.textContent = "✕";
+  del.onclick = () => row.remove();
+  row.append(selWrap, pos, del);
+  wrap.appendChild(row);
+}
+
+function renderPoolRows(containerId, targets, positions) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  (targets || []).forEach((t, i) =>
+    addPoolRow(containerId, t, String((positions || [])[i] || "")));
+}
+
+// { pool_targets, pool_positions } from the current rows. pool_positions is
+// the comma string the backend expects, "" when every position is left auto.
+function collectPoolRows(containerId) {
+  const targets = [], positions = [];
+  document.querySelectorAll(`#${containerId} .pool-row`).forEach((row) => {
+    const sel = row.querySelector("select");
+    const t = sel ? sel.value : "";
+    if (!t) return;
+    targets.push(t);
+    positions.push(row.querySelector("input").value.trim());
+  });
+  const anyPos = positions.some((p) => p !== "");
+  return { pool_targets: targets, pool_positions: anyPos ? positions.join(", ") : "" };
+}
+
+function splitPositions(str) {
+  return String(str || "").split(",").map((p) => p.trim());
 }
 
 function setChecklist(id, selected) {
@@ -1848,8 +1990,12 @@ function routePayload() {
       p.picker = getVal("r-stage-picker");
       p.confidence_threshold = getVal("r-stage-confidence");
       p.capable_first_threshold = getVal("r-stage-cap-first-threshold");
-      p.capable_hold_turns = getVal("r-stage-capable-hold");
-      p.efficient_hold_turns = getVal("r-stage-efficient-hold");
+      p.hold_turns = getVal("r-stage-hold");
+      p.capable_sticky = getCheck("r-stage-capable-sticky");
+      p.efficient_sticky = getCheck("r-stage-efficient-sticky");
+      p.cache_aware = getCheck("r-stage-cache-aware");
+      p.max_cache_penalty = getVal("r-stage-max-cache");
+      Object.assign(p, collectPoolRows("r-stage-pool-rows"));
       p.recent_turn_window = getVal("r-stage-window");
       p.capable_system_prompt = getVal("r-stage-cap-prompt");
       p.efficient_system_prompt = getVal("r-stage-eff-prompt");
@@ -1888,8 +2034,10 @@ function routePayload() {
       p.efficient_target = selVal("r-comp-efficient");
       p.confidence_threshold = getVal("r-comp-confidence");
       p.capable_first_threshold = getVal("r-comp-cap-first-threshold");
-      p.capable_hold_turns = getVal("r-comp-capable-hold");
-      p.efficient_hold_turns = getVal("r-comp-efficient-hold");
+      p.hold_turns = getVal("r-comp-hold");
+      p.capable_sticky = getCheck("r-comp-capable-sticky");
+      p.efficient_sticky = getCheck("r-comp-efficient-sticky");
+      Object.assign(p, collectPoolRows("r-comp-pool-rows"));
       p.classify_trigger = getVal("r-comp-trigger");
       p.stage_classifier_base_threshold = getVal("r-comp-cls-threshold");
       p.stage_classifier_threshold_step = getVal("r-comp-cls-step");
@@ -1922,6 +2070,8 @@ function routePayload() {
       p.vgr_breaker_cooldown_seconds = getVal("r-vgr-breaker-cooldown");
       p.vgr_confirmed_recovery_min_clean_tail = getVal("r-vgr-recovery-tail");
       p.vgr_efficient_turn_budget_seconds = getVal("r-vgr-turn-budget");
+      p.vgr_verifier_reasoning_tokens = getVal("r-vgr-verifier-tokens");
+      p.vgr_turn_judge_single_message = getCheck("r-vgr-single-message");
       break;
   }
   return p;
@@ -1939,13 +2089,18 @@ function wireRouteModal() {
   if (preset) preset.onclick = () => {
     setVal("r-stage-picker", "capable_first");
     setVal("r-stage-confidence", "0");
-    setVal("r-stage-capable-hold", "0");
-    setVal("r-stage-efficient-hold", "-1");
+    setVal("r-stage-hold", "0");
+    setCheck("r-stage-efficient-sticky", "true");
     const pp = document.getElementById("r-stage-cap-prompt");
     if (pp && !pp.value.trim())
       pp.value = "Inspect the task and plan before modifying files.";
-    toast("Plan/Execute preset applied", "Save the route to store it.", "ok");
+    toast("Plan/Execute preset applied",
+          "Hold turns and sticky pins need a v0.5 server.", "ok");
   };
+  const stagePoolAdd = document.getElementById("r-stage-pool-add");
+  if (stagePoolAdd) stagePoolAdd.onclick = () => addPoolRow("r-stage-pool-rows", "", "");
+  const compPoolAdd = document.getElementById("r-comp-pool-add");
+  if (compPoolAdd) compPoolAdd.onclick = () => addPoolRow("r-comp-pool-rows", "", "");
   document.getElementById("r-save").onclick = () =>
     busyButton(document.getElementById("r-save"), "Saving...", async () => {
       const body = { route: routePayload() };

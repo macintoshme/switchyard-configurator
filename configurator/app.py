@@ -86,6 +86,14 @@ class ModelContextPayload(BaseModel):
     context_window: str | int | None = None
 
 
+class ModelReasoningPayload(BaseModel):
+    model: str
+    # v0.5 target reasoning effort (""/None clears). Format-validated.
+    reasoning_effort: str | None = None
+    # v0.5: send media as base64 inline instead of URL.
+    media: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Health / status
 # ---------------------------------------------------------------------------
@@ -249,6 +257,12 @@ def set_model_extras(payload: ModelExtrasPayload) -> dict:
 @app.post("/api/models/context")
 def set_model_context(payload: ModelContextPayload) -> dict:
     return manager.set_model_context(payload.model, payload.context_window)
+
+
+@app.post("/api/models/reasoning")
+def set_model_reasoning(payload: ModelReasoningPayload) -> dict:
+    return manager.set_model_reasoning(
+        payload.model, payload.reasoning_effort, payload.media)
 
 
 # ---------------------------------------------------------------------------

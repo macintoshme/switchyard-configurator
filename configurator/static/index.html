@@ -440,17 +440,34 @@
             <div></div>
           </div>
           <div class="grid2">
-            <label>Capable hold turns (0 = off, -1 = pin)
-              <input id="r-stage-capable-hold" type="number" step="1" min="-1" placeholder="2" />
+            <label>Hold turns (0 = off)
+              <input id="r-stage-hold" type="number" step="1" min="0" placeholder="2" />
             </label>
-            <label>Efficient hold turns (0 = off, -1 = pin)
-              <input id="r-stage-efficient-hold" type="number" step="1" min="-1" placeholder="0" />
+            <label>Max cache penalty (default 2.5)
+              <input id="r-stage-max-cache" type="number" step="0.1" min="1" placeholder="2.5" />
             </label>
           </div>
-          <p class="help">Hold turns keep a tier after switching into it even against contrary signals; <code>-1</code> pins that tier for the session. The capable-first threshold applies when the picker is <code>capable_first</code>.</p>
+          <div class="bool-row">
+            <input type="checkbox" id="r-stage-capable-sticky" />
+            <label for="r-stage-capable-sticky">capable_sticky — pin the capable tier for the session once switched into it</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-stage-efficient-sticky" />
+            <label for="r-stage-efficient-sticky">efficient_sticky — pin the efficient tier for the session once switched into it</label>
+          </div>
+          <div class="bool-row">
+            <input type="checkbox" id="r-stage-cache-aware" />
+            <label for="r-stage-cache-aware">cache_aware — check the destination's predicted prompt-cache penalty before a discretionary switch</label>
+          </div>
+          <p class="help">Hold turns keep the tier just switched into for that many requests even against contrary signals; the sticky flags pin a tier for the whole session. The capable-first threshold applies when the picker is <code>capable_first</code>.</p>
+          <p class="help v05">Hold turns, sticky pins, cache-aware switching, and the target pool need Switchyard <b>v0.5</b>: a v0.4 server rejects these keys and will not start.</p>
           <div>
             <button type="button" class="btn small" id="r-stage-preset" title="Start capable, pin efficient after the first switch, planning prompt on the capable tier">Apply Plan/Execute preset</button>
           </div>
+          <div class="subhead">Intermediate tier pool <span class="tag v05">v0.5</span></div>
+          <p class="help">Ordered tiers between capable and efficient. Positions place each tier on the routing score line; leave blank to split <code>[0, 1]</code> into equal bands.</p>
+          <div id="r-stage-pool-rows"></div>
+          <button type="button" class="btn small" id="r-stage-pool-add">+ Add pool target</button>
           <details class="advanced">
             <summary>Advanced: windows, per-tier prompts, handoff notes, classifier fallback</summary>
             <label>Recent turn window (blank = server default 3)
@@ -614,13 +631,23 @@
               <div></div>
             </div>
             <div class="grid2">
-              <label>Capable hold turns (0 = off, -1 = pin)
-                <input id="r-comp-capable-hold" type="number" step="1" min="-1" placeholder="2" />
+              <label>Hold turns (0 = off)
+                <input id="r-comp-hold" type="number" step="1" min="0" placeholder="2" />
               </label>
-              <label>Efficient hold turns (0 = off, -1 = pin)
-                <input id="r-comp-efficient-hold" type="number" step="1" min="-1" placeholder="CF: -1 / EF: 0" />
-              </label>
+              <div></div>
             </div>
+            <div class="bool-row">
+              <input type="checkbox" id="r-comp-capable-sticky" />
+              <label for="r-comp-capable-sticky">capable_sticky — pin capable for the session once switched into it</label>
+            </div>
+            <div class="bool-row">
+              <input type="checkbox" id="r-comp-efficient-sticky" />
+              <label for="r-comp-efficient-sticky">efficient_sticky — pin efficient for the session once switched into it</label>
+            </div>
+            <p class="help v05">Hold turns, sticky pins, and the target pool need Switchyard <b>v0.5</b>.</p>
+            <div class="subhead">Intermediate tier pool <span class="tag v05">v0.5</span></div>
+            <div id="r-comp-pool-rows"></div>
+            <button type="button" class="btn small" id="r-comp-pool-add">+ Add pool target</button>
             <div class="subhead">Decision-model judge</div>
             <p class="help">Applies only when the classifier judge names a decision target (configured on the Providers tab). Blank fields keep the server defaults: cutoff 0.6, cutoff applied to <code>capable_first</code>.</p>
             <div class="grid2">
@@ -705,7 +732,7 @@
             <label for="r-vgr-attach">efficient_supports_attachments (else attachments always escalate)</label>
           </div>
           <details class="advanced">
-            <summary>Advanced: circuit breaker, recovery tail, turn budget</summary>
+            <summary>Advanced: circuit breaker, recovery tail, turn budget, verifier</summary>
             <div class="grid2">
               <label>Breaker threshold (consecutive failures)
                 <input id="r-vgr-breaker-threshold" type="number" step="1" min="1" placeholder="5" />
@@ -721,6 +748,16 @@
               <label>Efficient turn budget (seconds / session)
                 <input id="r-vgr-turn-budget" type="number" step="1" min="0.1" placeholder="unset" />
               </label>
+            </div>
+            <div class="grid2">
+              <label>Verifier reasoning tokens <span class="tag v05">v0.5</span>
+                <input id="r-vgr-verifier-tokens" type="number" step="1" min="0" placeholder="0" />
+              </label>
+              <div></div>
+            </div>
+            <div class="bool-row">
+              <input type="checkbox" id="r-vgr-single-message" />
+              <label for="r-vgr-single-message">turn_judge_single_message <span class="tag v05">v0.5</span> — show the turn judge its condensed session as one user message</label>
             </div>
           </details>
         </div>
@@ -748,6 +785,22 @@
           <input id="m-context-window" type="number" min="1" placeholder="blank = not advertised" />
           <span class="help" id="m-context-help">Written to this model's passthrough route as <code>context_window</code>; the proxy reports it as <code>context_length</code> in GET /v1/models. Advertise-only - requests are not limited by it.</span>
         </label>
+
+        <div class="subhead">Reasoning <span class="tag v05">v0.5</span></div>
+        <div class="grid2">
+          <label>Reasoning effort override
+            <input id="m-reasoning-effort" list="effort-options" placeholder="blank = pass the request's effort through" />
+            <datalist id="effort-options"></datalist>
+            <span class="help" id="m-reasoning-help">Stored as <code>reasoning_effort</code> on this target; overrides the effort for every request routed to it.</span>
+          </label>
+          <div>
+            <div class="bool-row">
+              <input type="checkbox" id="m-reasoning-media" />
+              <label for="m-reasoning-media">media = base64 (inline attachments instead of URLs)</label>
+            </div>
+            <div id="m-effort-map"></div>
+          </div>
+        </div>
 
         <div class="subhead">Capabilities</div>
         <p class="help">What this model accepts. Stored as <code>supports_*</code> keys in the target's <code>extra_body</code>, and mirrored onto this model's passthrough route with the keys the switchyard server <em>enforces</em> and publishes in <code>GET /v1/models</code>: Images &rarr; <code>vision</code>, Tools &rarr; <code>tool_calling</code> (block = explicit false, requests are rejected at the gateway; unset = remove the key). Reasoning effort &rarr; <code>reasoning_levels</code>: block writes <code>[]</code> (rejects every reasoning control); allow keeps an advertised effort list untouched. The remaining flags are extra_body metadata for extension policies. Use the select to leave a capability unset, allow it, or explicitly block it.</p>

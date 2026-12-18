@@ -206,12 +206,25 @@ class Route:
     # standalone stage_router, 0.0 in the composite stage table.
     capable_first_threshold: str = ""
     # Requests kept on a tier after switching into it, even against contrary
-    # signals. 0 disables the hold; -1 pins the tier for the session.
-    capable_hold_turns: str = ""   # server default 2
-    efficient_hold_turns: str = ""  # server default 0 (composite capable-first: -1)
+    # signals. Switchyard v0.5 unified this: hold_turns holds whatever tier
+    # was just switched into, and the sticky flags express the old
+    # "-1 = pin for the session" (negative hold_turns is rejected).
+    hold_turns: str = ""             # server default 2; 0 disables the hold
+    capable_sticky: str = "false"    # bool; pins capable after switching in
+    efficient_sticky: str = "false"  # bool; pins efficient after switching in
     # recent_turn_window is shared; stage default (3) applied at emit time
     capable_system_prompt: str = ""
     efficient_system_prompt: str = ""
+    # Ordered intermediate target pool ([routes.X.pool], v0.5): adds tiers
+    # between the required capable/efficient pair. pool_positions is a
+    # comma-separated list parallel to pool_targets; blank = server default.
+    pool_targets: list[str] = field(default_factory=list)
+    pool_positions: str = ""
+    # Cache-aware switching (v0.5, standalone stage_router only): checks the
+    # destination's predicted prompt-cache penalty before a discretionary
+    # switch. max_cache_penalty defaults to 2.5 and must be >= 1.0.
+    cache_aware: str = "false"  # bool
+    max_cache_penalty: str = ""
 
     # stage_router [routes.X.handoff_notes] block
     handoff_escalation_note: str = ""
@@ -260,6 +273,10 @@ class Route:
     vgr_efficient_turn_budget_seconds: str = ""  # per-session efficient cap
     vgr_latch_escalation: str = "false"  # keep escalated after a failure
     vgr_efficient_supports_attachments: str = "false"  # else attachments escalate
+    # v0.5 verifier settings (#1482): thinking budget for verifier calls, and
+    # a single-message judge view of the turn.
+    vgr_verifier_reasoning_tokens: str = ""  # server default 0
+    vgr_turn_judge_single_message: str = "false"  # bool
 
     # --- Decision judge (v0.4.0) ---
     # When the classifier's judge is a decision target ([decision_targets],
@@ -328,17 +345,17 @@ class Route:
                 refs.append(self.default_target)
             return list(dict.fromkeys(r for r in refs if r))
         if self.type == "stage_router":
-            return [
-                m for m in (self.capable_target, self.efficient_target) if m
-            ]
+            refs = [self.capable_target, self.efficient_target, *self.pool_targets]
+            return list(dict.fromkeys(m for m in refs if m))
         if self.type == "advisor":
             return [
                 m for m in (self.executor_target, self.advisor_target) if m
             ]
         if self.type == "composite":
-            # classifier judge + stage capable/efficient tiers
+            # classifier judge + stage capable/efficient tiers + stage pool
             refs = [self.stage_classifier_target,
-                    self.capable_target, self.efficient_target]
+                    self.capable_target, self.efficient_target,
+                    *self.pool_targets]
             return list(dict.fromkeys(r for r in refs if r))
         if self.type == "vgr":
             # serving tiers + verifiers; a verifier may name a tier again
@@ -392,6 +409,12 @@ LLM_CLIENT_FORMATS: list[str] = [
     "amazon_converse",
 ]
 FORMATS_REQUIRING_V05: list[str] = ["amazon_converse"]
+
+# Reasoning-effort levels the server enforces on reasoning_effort /
+# reasoning_effort_map values for these provider formats (Switchyard v0.5);
+# the OpenAI formats pass any non-empty string through to the endpoint.
+FORMATS_WITH_LOCKED_EFFORTS: list[str] = ["anthropic_messages", "amazon_converse"]
+LOCKED_EFFORTS: list[str] = ["low", "medium", "high", "xhigh", "max"]
 
 # Decision model protocols accepted by the v0.4.0 server ([decision_clients]
 # "format" key). See upstream docs/protocols/decisions.md.

@@ -37,7 +37,9 @@ from switchyard_config.files import clear_draft, rotate_backups, write_draft
 from switchyard_config.models import (
     CANNED_FINISH_REASONS,
     DECISION_FORMATS,
+    FORMATS_WITH_LOCKED_EFFORTS,
     LLM_CLIENT_FORMATS,
+    LOCKED_EFFORTS,
     ROUTE_EXTRA_FIELDS,
     ROUTE_TYPE_KEYS,
     ROUTE_TYPES,
@@ -217,8 +219,13 @@ def route_to_dict(r: Route) -> dict:
         "picker": r.picker,
         "confidence_threshold": r.confidence_threshold,
         "capable_first_threshold": r.capable_first_threshold,
-        "capable_hold_turns": r.capable_hold_turns,
-        "efficient_hold_turns": r.efficient_hold_turns,
+        "hold_turns": r.hold_turns,
+        "capable_sticky": r.capable_sticky,
+        "efficient_sticky": r.efficient_sticky,
+        "pool_targets": list(r.pool_targets),
+        "pool_positions": r.pool_positions,
+        "cache_aware": r.cache_aware,
+        "max_cache_penalty": r.max_cache_penalty,
         "unmatched_steps": r.unmatched_steps,
         "vgr_judge_target": r.vgr_judge_target,
         "vgr_capable_judge_target": r.vgr_capable_judge_target,
@@ -235,6 +242,8 @@ def route_to_dict(r: Route) -> dict:
         "vgr_efficient_turn_budget_seconds": r.vgr_efficient_turn_budget_seconds,
         "vgr_latch_escalation": r.vgr_latch_escalation,
         "vgr_efficient_supports_attachments": r.vgr_efficient_supports_attachments,
+        "vgr_verifier_reasoning_tokens": r.vgr_verifier_reasoning_tokens,
+        "vgr_turn_judge_single_message": r.vgr_turn_judge_single_message,
         "decision_cutoff": r.decision_cutoff,
         "decision_apply_cutoff_to": r.decision_apply_cutoff_to,
         "decision_instructions": r.decision_instructions,
@@ -406,8 +415,13 @@ def route_from_dict(d: dict) -> Route:
         picker=_str(d.get("picker"), "efficient_first"),
         confidence_threshold=_str(d.get("confidence_threshold"), "0.5"),
         capable_first_threshold=_str(d.get("capable_first_threshold")),
-        capable_hold_turns=_str(d.get("capable_hold_turns")),
-        efficient_hold_turns=_str(d.get("efficient_hold_turns")),
+        hold_turns=_str(d.get("hold_turns")),
+        capable_sticky=_str(d.get("capable_sticky"), "false"),
+        efficient_sticky=_str(d.get("efficient_sticky"), "false"),
+        pool_targets=_str_list(d.get("pool_targets")),
+        pool_positions=_str(d.get("pool_positions")),
+        cache_aware=_str(d.get("cache_aware"), "false"),
+        max_cache_penalty=_str(d.get("max_cache_penalty")),
         unmatched_steps=_str(d.get("unmatched_steps")),
         vgr_judge_target=_str(d.get("vgr_judge_target")),
         vgr_capable_judge_target=_str(d.get("vgr_capable_judge_target")),
@@ -427,6 +441,9 @@ def route_from_dict(d: dict) -> Route:
         vgr_latch_escalation=_str(d.get("vgr_latch_escalation"), "false"),
         vgr_efficient_supports_attachments=_str(
             d.get("vgr_efficient_supports_attachments"), "false"),
+        vgr_verifier_reasoning_tokens=_str(d.get("vgr_verifier_reasoning_tokens")),
+        vgr_turn_judge_single_message=_str(
+            d.get("vgr_turn_judge_single_message"), "false"),
         decision_cutoff=_str(d.get("decision_cutoff")),
         decision_apply_cutoff_to=_str(d.get("decision_apply_cutoff_to")),
         decision_instructions=_str(d.get("decision_instructions")),
@@ -471,6 +488,28 @@ def route_from_dict(d: dict) -> Route:
 # ---------------------------------------------------------------------------
 # Validation (mirrors the TUI's _validate_provider / _validate_route)
 # ---------------------------------------------------------------------------
+
+def _validate_stage_pool(r: Route) -> str | None:
+    """Check the optional v0.5 target pool (stage_router / composite)."""
+    if not r.pool_targets:
+        if r.pool_positions.strip():
+            return "Pool positions set without any pool targets"
+        return None
+    if len(r.pool_targets) == 1:
+        return "A target pool needs two or more targets (or leave it empty)"
+    positions = [p.strip() for p in r.pool_positions.split(",") if p.strip()]
+    if positions and len(positions) != len(r.pool_targets):
+        return (
+            f"Pool positions has {len(positions)} value(s) for "
+            f"{len(r.pool_targets)} pool target(s)"
+        )
+    for p in positions:
+        try:
+            float(p)
+        except ValueError:
+            return f"Pool position {p!r} is not a number"
+    return None
+
 
 def validate_provider(p: Provider, state: ConfigState, editing_idx: int = -1) -> str | None:
     if not p.name:
@@ -851,16 +890,24 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
         minimum=0.0, maximum=1.0,
     ):
         return err
-    # Stage tuning (v0.4.0): thresholds are probabilities; hold turn counts
-    # accept -1 (pin after switching) but nothing below.
+    # Stage tuning: thresholds are probabilities; hold_turns (v0.5 unified)
+    # accepts 0 (no hold) and up — pins are sticky flags, not negative holds.
     if err := _run_validator(
         validate_float_field, r.capable_first_threshold, "Capable-first threshold",
         minimum=0.0, maximum=1.0,
     ):
         return err
-    for val, label in ((r.capable_hold_turns, "Capable hold turns"),
-                       (r.efficient_hold_turns, "Efficient hold turns")):
-        if err := _run_validator(validate_int_field, val, label, minimum=-1):
+    if err := _run_validator(validate_int_field, r.hold_turns, "Hold turns", minimum=0):
+        return err
+    if err := _validate_stage_pool(r):
+        return err
+    if r.type == "stage_router":
+        # Cache-aware switching (v0.5): the penalty is a cost ratio; the
+        # server requires a finite value 1.0 or greater.
+        if err := _run_validator(
+            validate_float_field, r.max_cache_penalty, "Max cache penalty",
+            minimum=1.0,
+        ):
             return err
     # Capability mode: 0/1/2 steps for an unmatched verdict.
     if err := _run_validator(
@@ -902,6 +949,11 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
         if err := _run_validator(
             validate_int_field, r.vgr_confirmed_recovery_min_clean_tail,
             "VGR confirmed recovery clean tail", minimum=0,
+        ):
+            return err
+        if err := _run_validator(
+            validate_int_field, r.vgr_verifier_reasoning_tokens,
+            "VGR verifier reasoning tokens", minimum=0,
         ):
             return err
         if r.efficient_target and r.capable_target and (
@@ -1416,13 +1468,20 @@ class ConfigManager:
             for m in p.selected_models:
                 ref = self.state.canonical_ref(p.name, m)
                 route = passthrough_by_id.get(m)
+                t_extras = self.state.target_extras.get(ref, {})
                 rows.append({
                     "ref": ref,
                     "model": m,
                     "ambiguous": counts.get(m, 0) > 1,
                     "provider": p.name,
                     "provider_label": provider_display_name(p),
+                    "provider_format": p.format or "openai_chat",
                     "extra_body": dict(self.state.model_extras.get(ref, {})),
+                    # v0.5 per-target reasoning controls (carried through
+                    # target_extras; the map is hand-authored, shown here).
+                    "reasoning_effort": t_extras.get("reasoning_effort", ""),
+                    "reasoning_effort_map": t_extras.get("reasoning_effort_map") or {},
+                    "reasoning_media": t_extras.get("media") == "base64",
                     "hint": model_hints.match_hint(m, hint_list),
                     # Advertised context: the passthrough route's value
                     # ("" when unset), the provider-detected value, and
@@ -2050,6 +2109,64 @@ class ConfigManager:
             return {
                 "ok": True,
                 "notification": f"Context window {advertised} for {opt['model']} - save to apply",
+                "state": self.snapshot(),
+            }
+
+    def set_model_reasoning(self, model: str, reasoning_effort: object,
+                            media: object) -> dict:
+        """Set (or clear) v0.5 per-target reasoning effort and media mode.
+
+        These live on the [targets.X] table, so they ride the per-target
+        extras and follow the target when it is re-referenced by routes.
+        """
+        with self._lock:
+            model = (model or "").strip()
+            if not model:
+                return {"ok": False, "error": "Model is required"}
+            canonical = {t["ref"]: t for t in self.state.target_options()}
+            if model not in canonical:
+                return {"ok": False, "error": f"Unknown or unselected model '{model}'"}
+            effort = str(reasoning_effort or "").strip().lower()
+            if effort:
+                prov = next(
+                    (p for p in self.state.providers if p.name == canonical[model]["provider"]),
+                    None,
+                )
+                fmt = (prov.format if prov else "openai_chat") or "openai_chat"
+                if (fmt in FORMATS_WITH_LOCKED_EFFORTS
+                        and effort not in LOCKED_EFFORTS):
+                    return {
+                        "ok": False,
+                        "error": f"{fmt} targets accept reasoning effort of "
+                        + ", ".join(LOCKED_EFFORTS),
+                    }
+            extras = self.state.target_extras.setdefault(model, {})
+            if effort and extras.get("reasoning_effort_map"):
+                return {
+                    "ok": False,
+                    "error": "This target has a reasoning_effort_map set; the "
+                    "server rejects a target with both - clear the map first.",
+                }
+            if effort:
+                extras["reasoning_effort"] = effort
+            else:
+                extras.pop("reasoning_effort", None)
+            if media:
+                extras["media"] = "base64"
+            else:
+                extras.pop("media", None)
+            if not extras:
+                self.state.target_extras.pop(model, None)
+            write_draft(self.state)
+            bits = []
+            if effort:
+                bits.append(f"reasoning effort {effort}")
+            if media:
+                bits.append("base64 media")
+            what = "set " + ", ".join(bits) if bits else "reasoning settings cleared"
+            return {
+                "ok": True,
+                "notification": f"{canonical[model]['model']} {what} - save to apply",
                 "state": self.snapshot(),
             }
 

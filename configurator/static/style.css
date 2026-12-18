@@ -103,6 +103,7 @@ td .mono { font-family: var(--mono); font-size: 12px; }
 .tag.warn { color: #241705; background: var(--warn); border-color: var(--warn); }
 .tag.err { color: #fff; background: var(--danger); border-color: var(--danger); }
 .tag.ok { color: #040b07; background: var(--accent2); border-color: var(--accent2); }
+.tag.v05 { color: var(--warn); background: transparent; border-color: var(--warn); }
 
 .empty { color: var(--muted); font-style: italic; padding: 18px; text-align: center; }
 
@@ -168,6 +169,13 @@ label span.help { display: block; margin-top: 3px; line-height: 1.35; }
 .probe-status.ok { color: var(--accent2); }
 .probe-status.err { color: var(--danger); }
 .help.err { color: var(--danger); }
+.help.v05 { color: var(--warn); }
+
+/* --- v0.5 target pool editor rows --- */
+.pool-row { display: grid; grid-template-columns: 1fr 110px 30px; gap: 6px; align-items: center; margin-top: 6px; }
+.pool-row input { margin: 0; }
+.pool-row .pool-del { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 15px; padding: 0; }
+.pool-row .pool-del:hover { color: var(--danger); }
 .models-head { display: flex; justify-content: space-between; align-items: center; margin: 8px 0 6px; font-size: 13px; }
 .models-head a { color: var(--accent); text-decoration: none; font-size: 12px; }
 

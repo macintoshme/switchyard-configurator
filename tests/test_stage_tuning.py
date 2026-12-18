@@ -1,5 +1,6 @@
-"""v0.4.0 stage tuning: unmatched_steps, hold turns, capable-first threshold,
-stage-settings alias normalization, and the composite stage-table shape."""
+"""Stage tuning: unmatched_steps, hold turns + sticky pins (v0.5 unified),
+capable-first threshold, stage-settings alias normalization, and the
+composite stage-table shape."""
 
 import tomllib
 
@@ -54,19 +55,21 @@ efficient_target = "t1"
 picker = "capable_first"
 confidence_threshold = 0.0
 capable_first_threshold = 0.35
-capable_hold_turns = 0
-efficient_hold_turns = -1
+hold_turns = 0
+efficient_sticky = true
 """
     s = _state(text)
     r = s.routes[0]
     assert r.capable_first_threshold == "0.35"
-    assert r.capable_hold_turns == "0"
-    assert r.efficient_hold_turns == "-1"
+    assert r.hold_turns == "0"
+    assert r.capable_sticky == "false"
+    assert r.efficient_sticky == "true"
     doc = tomllib.loads(generate_toml(s))
     rt = doc["routes"]["stage1"]
     assert rt["capable_first_threshold"] == 0.35
-    assert rt["capable_hold_turns"] == 0
-    assert rt["efficient_hold_turns"] == -1
+    assert rt["hold_turns"] == 0
+    assert rt["efficient_sticky"] is True
+    assert "capable_sticky" not in rt  # default-false flags stay off the file
     assert rt["picker"] == "capable_first"
     assert rt["confidence_threshold"] == 0.0
 
@@ -77,7 +80,7 @@ def test_plan_execute_shape_is_expressible():
         "name": "plan", "id": "switchyard/plan-execute", "type": "stage_router",
         "capable_target": "m-capable", "efficient_target": "m-efficient",
         "picker": "capable_first", "confidence_threshold": "0",
-        "capable_hold_turns": "0", "efficient_hold_turns": "-1",
+        "hold_turns": "0", "efficient_sticky": "true",
         "capable_system_prompt": "Inspect the task and plan before modifying files.",
     })
     s = _state(BASE)
@@ -86,8 +89,8 @@ def test_plan_execute_shape_is_expressible():
     rt = doc["routes"]["plan"]
     assert rt["picker"] == "capable_first"
     assert rt["confidence_threshold"] == 0.0
-    assert rt["capable_hold_turns"] == 0
-    assert rt["efficient_hold_turns"] == -1
+    assert rt["hold_turns"] == 0
+    assert rt["efficient_sticky"] is True
     assert rt["capable_system_prompt"].startswith("Inspect the task")
 
 
@@ -103,7 +106,8 @@ confidence_threshold = 0.5
 """
     doc = tomllib.loads(generate_toml(_state(text)))
     rt = doc["routes"]["plain"]
-    for key in ("capable_first_threshold", "capable_hold_turns", "efficient_hold_turns"):
+    for key in ("capable_first_threshold", "hold_turns", "capable_sticky",
+                "efficient_sticky"):
         assert key not in rt, key
 
 
@@ -152,12 +156,14 @@ classifier = { target = "t0" }
 capable_target = "t0"
 efficient_target = "t1"
 capable_first_threshold = 0.3
-efficient_hold_turns = -1
+hold_turns = 4
+capable_sticky = true
 """
     doc = tomllib.loads(generate_toml(_state(text)))
     stage = doc["routes"]["comp"]["stage"]
     assert stage["capable_first_threshold"] == 0.3
-    assert stage["efficient_hold_turns"] == -1
+    assert stage["hold_turns"] == 4
+    assert stage["capable_sticky"] is True
     # upstream composite stage accepts neither picker nor classifier
     assert "picker" not in stage
     assert "classifier" not in stage
@@ -230,11 +236,11 @@ def test_stage_tuning_validation(manager):
     assert state_mod.validate_route(_stage_route(capable_first_threshold="0.5"), st) is None
     assert "Capable-first threshold" in state_mod.validate_route(
         _stage_route(capable_first_threshold="1.5"), st)
-    assert state_mod.validate_route(_stage_route(efficient_hold_turns="-1"), st) is None
-    assert "Efficient hold turns" in state_mod.validate_route(
-        _stage_route(efficient_hold_turns="-2"), st)
-    assert "Capable hold turns" in state_mod.validate_route(
-        _stage_route(capable_hold_turns="x"), st)
+    # v0.5: hold_turns is a single count, 0 disables the hold, negatives pin
+    # via the sticky flags instead (the server rejects negative hold_turns).
+    assert state_mod.validate_route(_stage_route(hold_turns="0"), st) is None
+    assert "Hold turns" in state_mod.validate_route(_stage_route(hold_turns="-1"), st)
+    assert "Hold turns" in state_mod.validate_route(_stage_route(hold_turns="x"), st)
 
 
 def test_unmatched_steps_validation(manager):
@@ -250,10 +256,11 @@ def test_unmatched_steps_validation(manager):
 
 
 def test_route_dict_roundtrip_stage_tuning():
-    r = _stage_route(capable_first_threshold="0.35", capable_hold_turns="0",
-                     efficient_hold_turns="-1", unmatched_steps="1")
+    r = _stage_route(capable_first_threshold="0.35", hold_turns="0",
+                     efficient_sticky="true", unmatched_steps="1")
     back = route_from_dict(route_to_dict(r))
     assert back.capable_first_threshold == "0.35"
-    assert back.capable_hold_turns == "0"
-    assert back.efficient_hold_turns == "-1"
+    assert back.hold_turns == "0"
+    assert back.capable_sticky == "false"
+    assert back.efficient_sticky == "true"
     assert back.unmatched_steps == "1"

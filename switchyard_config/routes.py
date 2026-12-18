@@ -226,7 +226,8 @@ _KNOWN_ROUTE_KEYS = frozenset({
     "transcript_max_chars", "fail_open", "reviewer_system_prompt",
     "redo_feedback_prefix", "stage", "decision",
     "unmatched_steps", "capable_first_threshold",
-    "capable_hold_turns", "efficient_hold_turns",
+    "hold_turns", "capable_sticky", "efficient_sticky", "pool",
+    "cache_aware", "max_cache_penalty",
     # alias spellings normalized onto confidence_threshold / recent_turn_window
     "efficient_first_threshold", "recent_window", "threshold",
     # vgr (flat keys, all in the route table)
@@ -236,6 +237,7 @@ _KNOWN_ROUTE_KEYS = frozenset({
     "confirmed_recovery_min_clean_tail", "agentic_handoff", "compact_handoff",
     "efficient_turn_budget_seconds", "latch_escalation",
     "efficient_supports_attachments",
+    "verifier_reasoning_tokens", "turn_judge_single_message",
 })
 # Keys read inside the modeled sub-tables (classifier / stage_router judge
 # block, escalation table, handoff_notes table, policy table, composite
@@ -254,7 +256,7 @@ _STAGE_KEYS = frozenset({
     "capable_target", "efficient_target", "picker", "confidence_threshold",
     "recent_turn_window", "capable_system_prompt", "efficient_system_prompt",
     "handoff_notes", "classifier", "capable_first_threshold",
-    "capable_hold_turns", "efficient_hold_turns",
+    "hold_turns", "capable_sticky", "efficient_sticky", "pool",
     # serde aliases / docs spellings the loader normalizes onto the modeled
     # fields; consuming them keeps them out of stage_extra (emitting both an
     # alias and its canonical key would be a duplicate field).
@@ -322,6 +324,69 @@ def _migrate_legacy_cache_key(container: dict, where: str) -> None:
         )
 
 
+def _migrate_stage_holds(container: dict, where: str) -> None:
+    """Rewrite the per-tier hold keys onto v0.5's hold_turns + stickies.
+
+    v0.5 unified capable_hold_turns/efficient_hold_turns into hold_turns
+    (whatever tier was just switched into) and rejects the old pair. The
+    per-tier pin value -1 becomes the matching sticky flag; finite values
+    keep their meaning, so both old values mapping onto one key take the
+    maximum.
+    """
+    cap = container.pop("capable_hold_turns", None)
+    eff = container.pop("efficient_hold_turns", None)
+    if cap is None and eff is None:
+        return
+    finite: list[int] = []
+    for value, sticky, label in (
+        (cap, "capable_sticky", "capable"),
+        (eff, "efficient_sticky", "efficient"),
+    ):
+        if value is None:
+            continue
+        try:
+            num = int(value)
+        except (TypeError, ValueError):
+            MIGRATION_NOTES.append(
+                f"{where}: dropped unparseable {label}_hold_turns {value!r}"
+            )
+            continue
+        if num < 0:
+            container.setdefault(sticky, True)
+            MIGRATION_NOTES.append(
+                f"{where}: {label}_hold_turns = {num} became "
+                f"{sticky} = true (v0.5 pins with stickies)"
+            )
+        else:
+            finite.append(num)
+    if finite:
+        hold = max(finite)
+        if "hold_turns" not in container:
+            container["hold_turns"] = hold
+        note = f"{where}: merged per-tier hold turns into hold_turns = {hold}"
+        if len(finite) == 2 and finite[0] != finite[1]:
+            note += " (the larger of the two old values)"
+        MIGRATION_NOTES.append(note)
+
+
+# Sub-tables of a route table that carry stage settings (composite's stage
+# table and the per-verdict profile tables).
+_STAGE_SUBTABLES = ("stage", "efficient", "capable")
+
+
+def _migrate_legacy_route_keys(rcfg: dict, where: str) -> None:
+    """Apply all load-time renames to a raw route table and its sub-tables."""
+    containers = [(rcfg, where)]
+    containers += [
+        (rcfg[key], f"{where} {key} table")
+        for key in _STAGE_SUBTABLES
+        if isinstance(rcfg.get(key), dict)
+    ]
+    for container, name in containers:
+        _migrate_legacy_cache_key(container, name)
+        _migrate_stage_holds(container, name)
+
+
 def _route_extras(rcfg: dict, internal_type: str) -> dict:
     """Keys of a raw route table that the loader does not consume.
 
@@ -348,6 +413,16 @@ def _route_extras(rcfg: dict, internal_type: str) -> dict:
         # composite never reads a route-level handoff_notes table
         "handoff_notes": internal_type != "composite"
         and isinstance(rcfg.get("handoff_notes"), dict),
+        # v0.5 stage keys: consumed only for the types that model them;
+        # elsewhere they must ride in route.extra so a save is lossless.
+        "pool": internal_type in ("stage_router", "composite")
+        and isinstance(rcfg.get("pool"), dict),
+        "hold_turns": internal_type in ("stage_router", "composite"),
+        "capable_sticky": internal_type in ("stage_router", "composite"),
+        "efficient_sticky": internal_type in ("stage_router", "composite"),
+        # cache-aware switching is accepted on standalone stage routes only
+        "cache_aware": internal_type == "stage_router",
+        "max_cache_penalty": internal_type == "stage_router",
     }
     for key, ok in checks.items():
         if not ok:
@@ -614,6 +689,12 @@ def parse_routes_text(
             route.raw_type = rtype
             if isinstance(rmode, str):
                 route.raw_mode = rmode
+        else:
+            # v0.5 key renames (stage holds, cache penalty). Runs before the
+            # field readers and the extras snapshot so the modeled fields
+            # consume the new names and the legacy ones are never re-emitted.
+            if internal_type in ("stage_router", "composite"):
+                _migrate_legacy_route_keys(rcfg, f"route '{rname}'")
 
         def _resolve(key: str) -> str:
             """Resolve a target-name reference to a model ref (if known).
@@ -755,10 +836,29 @@ def parse_routes_text(
             route.recent_turn_window = str(stage_cfg["recent_window"])
         if "capable_first_threshold" in stage_cfg:
             route.capable_first_threshold = str(stage_cfg["capable_first_threshold"])
-        if "capable_hold_turns" in stage_cfg:
-            route.capable_hold_turns = str(stage_cfg["capable_hold_turns"])
-        if "efficient_hold_turns" in stage_cfg:
-            route.efficient_hold_turns = str(stage_cfg["efficient_hold_turns"])
+        if "hold_turns" in stage_cfg:
+            route.hold_turns = str(stage_cfg["hold_turns"])
+        if "capable_sticky" in stage_cfg:
+            route.capable_sticky = str(stage_cfg["capable_sticky"]).lower()
+        if "efficient_sticky" in stage_cfg:
+            route.efficient_sticky = str(stage_cfg["efficient_sticky"]).lower()
+        pool_cfg = stage_cfg.get("pool")
+        if internal_type in ("stage_router", "composite") and isinstance(pool_cfg, dict):
+            pool_refs = pool_cfg.get("targets")
+            if isinstance(pool_refs, list):
+                route.pool_targets = [
+                    _resolve_target(t, target_to_model)
+                    for t in pool_refs if isinstance(t, str) and t
+                ]
+            positions = pool_cfg.get("positions")
+            if isinstance(positions, list):
+                route.pool_positions = ", ".join(str(p) for p in positions)
+        if internal_type == "stage_router":
+            # cache-aware switching is a standalone-stage key only
+            if "cache_aware" in rcfg:
+                route.cache_aware = str(rcfg["cache_aware"]).lower()
+            if "max_cache_penalty" in rcfg:
+                route.max_cache_penalty = str(rcfg["max_cache_penalty"])
         if "capable_system_prompt" in stage_cfg:
             route.capable_system_prompt = str(stage_cfg["capable_system_prompt"])
         if "efficient_system_prompt" in stage_cfg:
@@ -792,6 +892,8 @@ def parse_routes_text(
                 ("vgr_latch_escalation", "latch_escalation", "false"),
                 ("vgr_efficient_supports_attachments",
                  "efficient_supports_attachments", "false"),
+                ("vgr_turn_judge_single_message",
+                 "turn_judge_single_message", "false"),
             ):
                 if key in rcfg:
                     setattr(route, field, str(rcfg[key]).lower())
@@ -801,6 +903,8 @@ def parse_routes_text(
                        "confirmed_recovery_min_clean_tail")
             _str_field("vgr_efficient_turn_budget_seconds",
                        "efficient_turn_budget_seconds")
+            _str_field("vgr_verifier_reasoning_tokens",
+                       "verifier_reasoning_tokens")
 
         # stage_router / composite classifier fallback block
         cb = None
@@ -878,12 +982,6 @@ def parse_routes_text(
             if m not in decision_names:
                 _ensure_model_in_providers(m, providers)
 
-        # One-time renames must happen before the extras snapshot below so
-        # the legacy key never rides into route.extra / stage_extra.
-        _migrate_legacy_cache_key(rcfg, f"route '{rname}'")
-        if isinstance(rcfg.get("stage"), dict):
-            _migrate_legacy_cache_key(rcfg["stage"], f"route '{rname}' stage table")
-
         # Round-trip extras: everything the loader above did not consume.
         # Target-name references inside these payloads are resolved to model
         # refs now (target numbering is regenerated on save) and re-numbered
@@ -907,8 +1005,12 @@ def parse_routes_text(
                 k: v for k, v in rcfg["policy"].items() if k not in _POLICY_KEYS
             }
         if internal_type == "composite" and isinstance(rcfg.get("stage"), dict):
+            # A pool dict is consumed by the stage reader above; a pool with
+            # any other shape is not, so it must still ride in stage_extra.
             route.stage_extra = {
-                k: v for k, v in rcfg["stage"].items() if k not in _STAGE_KEYS
+                k: v for k, v in rcfg["stage"].items()
+                if k not in _STAGE_KEYS
+                or (k == "pool" and not isinstance(v, dict))
             }
         resolve_target = lambda name: target_to_model.get(name, name)  # noqa: E731
         for attr in ("extra", "classifier_extra", "escalation_extra",
@@ -1054,6 +1156,22 @@ def _decision_block(route: Route) -> dict | None:
         block["apply_cutoff_to"] = route.decision_apply_cutoff_to
     if route.decision_instructions.strip():
         block["instructions"] = route.decision_instructions
+    return block
+
+
+def _pool_block(route: Route, tn) -> dict | None:
+    """Build the ``[routes.X.pool]`` (or composite stage) sub-table, or None.
+
+    ``pool_positions`` is optional and parallel to ``pool_targets``; a
+    trailing-comma or count mismatch was rejected at validation time, so
+    the split here is exact.
+    """
+    if not route.pool_targets:
+        return None
+    block: dict[str, object] = {"targets": [tn(m) for m in route.pool_targets]}
+    positions = [p.strip() for p in route.pool_positions.split(",") if p.strip()]
+    if positions:
+        block["positions"] = [float(p) for p in positions]
     return block
 
 
@@ -1423,10 +1541,19 @@ def generate_toml(s: ConfigState) -> str:
                 stw = route.recent_turn_window.strip()
                 if stw:
                     r["recent_turn_window"] = int(stw)
-                if route.capable_hold_turns.strip():
-                    r["capable_hold_turns"] = int(route.capable_hold_turns)
-                if route.efficient_hold_turns.strip():
-                    r["efficient_hold_turns"] = int(route.efficient_hold_turns)
+                if route.hold_turns.strip():
+                    r["hold_turns"] = int(route.hold_turns)
+                if _parse_bool(route.capable_sticky, False):
+                    r["capable_sticky"] = True
+                if _parse_bool(route.efficient_sticky, False):
+                    r["efficient_sticky"] = True
+                pool_block = _pool_block(route, tn)
+                if pool_block is not None:
+                    r["pool"] = pool_block
+                if _parse_bool(route.cache_aware, False):
+                    r["cache_aware"] = True
+                if route.max_cache_penalty.strip():
+                    r["max_cache_penalty"] = float(route.max_cache_penalty)
                 if route.capable_system_prompt.strip():
                     r["capable_system_prompt"] = route.capable_system_prompt
                 if route.efficient_system_prompt.strip():
@@ -1513,6 +1640,12 @@ def generate_toml(s: ConfigState) -> str:
                     r["latch_escalation"] = True
                 if _parse_bool(route.vgr_efficient_supports_attachments, False):
                     r["efficient_supports_attachments"] = True
+                if route.vgr_verifier_reasoning_tokens.strip():
+                    r["verifier_reasoning_tokens"] = int(
+                        route.vgr_verifier_reasoning_tokens
+                    )
+                if _parse_bool(route.vgr_turn_judge_single_message, False):
+                    r["turn_judge_single_message"] = True
 
             elif route.type == "composite":
                 stage_block: dict[str, object] = {}
@@ -1530,10 +1663,15 @@ def generate_toml(s: ConfigState) -> str:
                 stw = route.recent_turn_window.strip()
                 if stw:
                     stage_block["recent_turn_window"] = int(stw)
-                if route.capable_hold_turns.strip():
-                    stage_block["capable_hold_turns"] = int(route.capable_hold_turns)
-                if route.efficient_hold_turns.strip():
-                    stage_block["efficient_hold_turns"] = int(route.efficient_hold_turns)
+                if route.hold_turns.strip():
+                    stage_block["hold_turns"] = int(route.hold_turns)
+                if _parse_bool(route.capable_sticky, False):
+                    stage_block["capable_sticky"] = True
+                if _parse_bool(route.efficient_sticky, False):
+                    stage_block["efficient_sticky"] = True
+                pool_block = _pool_block(route, tn)
+                if pool_block is not None:
+                    stage_block["pool"] = pool_block
                 if route.capable_system_prompt.strip():
                     stage_block["capable_system_prompt"] = route.capable_system_prompt
                 if route.efficient_system_prompt.strip():
