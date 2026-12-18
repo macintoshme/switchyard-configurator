@@ -737,8 +737,9 @@
         </label>
 
         <div class="subhead">Capabilities</div>
-        <p class="help">What this model accepts. Stored as <code>supports_*</code> keys in the target's <code>extra_body</code>; the switchyard translation layer passes content through by default, so these serve extension policies and documentation. Use the select to leave a capability unset, allow it, or explicitly block it.</p>
+        <p class="help">What this model accepts. Stored as <code>supports_*</code> keys in the target's <code>extra_body</code>, and mirrored onto this model's passthrough route with the keys the switchyard server <em>enforces</em> and publishes in <code>GET /v1/models</code>: Images &rarr; <code>vision</code>, Tools &rarr; <code>tool_calling</code> (block = explicit false, requests are rejected at the gateway; unset = remove the key). Reasoning effort &rarr; <code>reasoning_levels</code>: block writes <code>[]</code> (rejects every reasoning control); allow keeps an advertised effort list untouched. The remaining flags are extra_body metadata for extension policies. Use the select to leave a capability unset, allow it, or explicitly block it.</p>
         <div id="m-capabilities" class="cap-grid"></div>
+        <p class="help hidden" id="m-route-caps"></p>
 
         <div id="m-tunables-section" class="hidden">
           <div class="subhead">Provider tunables</div>

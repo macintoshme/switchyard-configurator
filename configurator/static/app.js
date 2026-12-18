@@ -53,10 +53,12 @@ const SECTION_FOR_TYPE = {
   vgr: ["vgr"],
 };
 
-// Capability flags recognized by the Models tab. Keys mirror upstream
-// switchyard's TargetCapabilities extension-point API
-// (crates/switchyard-translation/src/policy.rs); they ride in the target's
-// extra_body. [key, label, chip, description]
+// Capability flags recognized by the Models tab. All of them ride in the
+// target's extra_body (documentation + extension policies); the Images,
+// Tools and Reasoning-effort selects are additionally mirrored onto the
+// model's passthrough route as the route-level keys the server enforces
+// and publishes: vision, tool_calling, reasoning_levels.
+// [key, label, chip, description]
 const CAPABILITY_FLAGS = [
   ["supports_images", "Images", "images", "accepts image content blocks"],
   ["supports_audio", "Audio", "audio", "accepts audio content blocks"],
@@ -1108,6 +1110,7 @@ function openModelModal(ref) {
     provider_label: row ? row.provider_label : null,
     context: row ? String(row.context_window || "") : "",
     contextOriginal: row ? String(row.context_window || "") : "",
+    routeCaps: row && row.route_caps ? row.route_caps : null,
     extras: JSON.parse(JSON.stringify((row && row.extra_body) || {})),
   };
   renderModelModal();
@@ -1209,6 +1212,32 @@ function renderModelModal() {
       else extras[key] = sel.value === "true";
       renderModelModal();
     });
+
+  // What the passthrough route currently enforces/advertises (route-level
+  // keys the switchyard server reads), so selects and policy line up.
+  const capsLine = document.getElementById("m-route-caps");
+  const rc = MODEX.routeCaps;
+  if (capsLine) {
+    if (!rc) {
+      capsLine.classList.add("hidden");
+      capsLine.innerHTML = "";
+    } else {
+      const parts = [];
+      const fmt = (v) => (v === true ? "yes" : v === false ? "blocked" : "default");
+      parts.push(`vision = ${fmt(rc.vision)}`, `tool_calling = ${fmt(rc.tool_calling)}`);
+      parts.push(Array.isArray(rc.reasoning_levels)
+        ? (rc.reasoning_levels.length
+            ? `reasoning levels: ${escapeHtml(rc.reasoning_levels.join(", "))}`
+            : "reasoning: blocked")
+        : "reasoning: any effort");
+      capsLine.innerHTML =
+        `Currently enforced on this model's route: <span class="mono">${parts.join(" · ")}</span>`
+        + ` - publishing <span class="mono">supports_vision</span>,`
+        + ` <span class="mono">tool_calling</span> and`
+        + ` <span class="mono">supported_reasoning_efforts</span> in GET /v1/models.`;
+      capsLine.classList.remove("hidden");
+    }
+  }
 
   // Provider tunables declared by the hint: one select each, writing the
   // value at its hinted dot path inside extra_body.

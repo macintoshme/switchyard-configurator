@@ -1403,6 +1403,13 @@ class ConfigManager:
                     "context_window": route.context_window if route else "",
                     "detected_context": p.model_context.get(m),
                     "has_passthrough_route": route is not None,
+                    # Route-level capability keys the server enforces and
+                    # advertises (None entry = unset/accept-default).
+                    "route_caps": None if route is None else {
+                        "vision": route.extra.get("vision"),
+                        "tool_calling": route.extra.get("tool_calling"),
+                        "reasoning_levels": route.extra.get("reasoning_levels"),
+                    },
                 })
         return rows
 
@@ -1867,12 +1874,76 @@ class ConfigManager:
                 self.state.model_extras[model] = cleaned
             else:
                 self.state.model_extras.pop(model, None)
+            mirrored = self._mirror_route_caps(model, cleaned)
             write_draft(self.state)
+            note = f"Model settings saved for {model}"
+            if mirrored:
+                note += (
+                    f" - gateway capability keys updated on {mirrored} "
+                    f"route{'' if mirrored == 1 else 's'}"
+                )
             return {
                 "ok": True,
-                "notification": f"Model settings saved for {model}",
+                "notification": note,
                 "state": self.snapshot(),
             }
+
+    # Capability selects that the switchyard server *enforces* per route
+    # (route-level TOML keys, not the target extra_body): ``vision`` and
+    # ``tool_calling`` are tri-state booleans where only an explicit false
+    # rejects inputs, and ``reasoning_levels`` lists the accepted efforts
+    # ([] rejects every reasoning control; the old v0.4 ``reasoning`` bool
+    # was removed upstream and now fails to parse).
+    _CAP_ROUTE_BOOL_KEYS = {"supports_images": "vision", "supports_tools": "tool_calling"}
+
+    def _mirror_route_caps(self, ref: str, cleaned: dict) -> int:
+        """Mirror the Models-tab capability selects onto route-level keys.
+
+        Applied to every passthrough route whose target resolves to this
+        (provider, model) pair; models shared by several providers have no
+        passthrough route, so their capabilities stay extra_body-only until
+        the routed routes are tuned directly. Returns the number of routes
+        changed.
+
+        ``supports_images``/``supports_tools``: allow -> true, block ->
+        false, unset -> remove the key (server default).
+        ``supports_reasoning_effort``: block -> ``reasoning_levels = []``;
+        allow/unset -> leave an advertised effort list untouched, clearing
+        only a blocking empty list (allow restores accept-any).
+        """
+        parsed = parse_ref(ref)
+        provider, model = parsed if parsed else ("", ref)
+        changed = 0
+        for r in self.state.routes:
+            if r.type != "passthrough":
+                continue
+            t_parsed = parse_ref(r.target)
+            t_provider, t_model = t_parsed if t_parsed else ("", r.target)
+            if t_model != model or (t_provider and provider and t_provider != provider):
+                continue
+            touched = False
+            for cap, key in self._CAP_ROUTE_BOOL_KEYS.items():
+                if cap not in cleaned:
+                    if key in r.extra:
+                        del r.extra[key]
+                        touched = True
+                elif isinstance(cleaned[cap], bool):
+                    if r.extra.get(key) is not cleaned[cap]:
+                        r.extra[key] = cleaned[cap]
+                        touched = True
+            effort = cleaned.get("supports_reasoning_effort")
+            levels = r.extra.get("reasoning_levels")
+            if effort is False:
+                if levels != []:
+                    r.extra["reasoning_levels"] = []
+                    touched = True
+            elif effort is True and isinstance(levels, list) and not levels:
+                # Un-block: accept any effort again (keeps a curated list intact).
+                del r.extra["reasoning_levels"]
+                touched = True
+            if touched:
+                changed += 1
+        return changed
 
     @classmethod
     def _validate_extra_value(cls, value: object, label: str) -> str | None:
