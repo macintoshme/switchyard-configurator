@@ -1523,6 +1523,12 @@ def generate_toml(s: ConfigState) -> str:
                     r["classify_trigger"] = route.classify_trigger
                 if route.max_output_tokens.strip():
                     r["max_output_tokens"] = int(route.max_output_tokens)
+                # Windowing carries the anchor turn plus the last N turns -
+                # including assistant and tool traffic - to the judge. Without
+                # it the judge sees user messages only, so injections hidden
+                # in tool output (pasted files, command results) are invisible.
+                if route.recent_turn_window.strip():
+                    r["recent_turn_window"] = int(route.recent_turn_window)
                 if route.policy_selector.strip():
                     r["policy"] = {"type": route.policy_type or "target_selector", "selector": route.policy_selector}
                 if r.get("mode") != "custom":

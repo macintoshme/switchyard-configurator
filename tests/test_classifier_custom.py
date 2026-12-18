@@ -73,6 +73,22 @@ def test_custom_emits_models_groups_not_flat_targets():
                                "selector": "/decision/target"}
 
 
+def test_custom_recent_turn_window_survives_save():
+    # The judge's windowed path is what lets a custom classifier see
+    # assistant/tool traffic (where injected instructions hide). The field
+    # must survive a configurator save, or every UI edit silently strips it.
+    import tomllib
+    state = _state()
+    state.routes[0].recent_turn_window = "30"
+    toml = generate_toml(state)
+    doc = tomllib.loads(toml)
+    assert doc["routes"]["secretguard"]["recent_turn_window"] == 30
+    routes, providers = _parse(toml)
+    assert routes[0].recent_turn_window == "30"
+    toml2 = generate_toml(ConfigState(providers=providers, routes=routes))
+    assert toml2 == toml
+
+
 def test_custom_round_trip_stable():
     state = _state()
     toml1 = generate_toml(state)

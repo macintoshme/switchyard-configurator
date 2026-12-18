@@ -1046,6 +1046,10 @@ def validate_route(r: Route, state: ConfigState, editing_idx: int = -1) -> str |
             return err
 
     if r.type == "llm_classifier_custom":
+        if err := _run_validator(validate_int_field,
+            r.recent_turn_window, "Recent turn window", minimum=0
+        ):
+            return err
         if len(r.targets) < 2:
             return "Custom classifier requires at least 2 routing targets"
         if not r.response_schema.strip():

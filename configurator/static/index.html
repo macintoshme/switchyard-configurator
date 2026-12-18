@@ -407,9 +407,14 @@
                 </select>
               </label>
             </div>
-            <label>Max output tokens (judge)
-              <input id="r-cust-max-tokens" type="number" min="1" value="4096" />
-            </label>
+            <div class="grid2">
+              <label>Recent turn window (blank = user turns only)
+                <input id="r-cust-window" type="number" min="0" placeholder="30" />
+              </label>
+              <label>Max output tokens (judge)
+                <input id="r-cust-max-tokens" type="number" min="1" value="4096" />
+              </label>
+            </div>
             <label>Judge prompt
               <textarea id="r-cust-prompt" class="field-area" placeholder="Choose the best configured target for this request..."></textarea>
             </label>

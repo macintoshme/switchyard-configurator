@@ -1551,6 +1551,7 @@ function openRouteModal(route, index) {
   setVal("r-cust-schema", v("response_schema", ""));
   setVal("r-cust-trigger", v("classify_trigger", "every_request"));
   setVal("r-cust-rft", v("response_format_type", "json_schema"));
+  setVal("r-cust-window", v("recent_turn_window", ""));
   setVal("r-cust-max-tokens", v("max_output_tokens", "4096"));
   setVal("r-cust-prompt", v("prompt", ""));
   // stage_router
@@ -1981,6 +1982,7 @@ function routePayload() {
       p.response_schema = getVal("r-cust-schema");
       p.classify_trigger = getVal("r-cust-trigger");
       p.response_format_type = getVal("r-cust-rft");
+      p.recent_turn_window = getVal("r-cust-window");
       p.max_output_tokens = getVal("r-cust-max-tokens");
       p.prompt = getVal("r-cust-prompt");
       break;
